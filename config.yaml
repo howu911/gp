@@ -1,0 +1,90 @@
+# 默认配置。首次启动时会把下面的指数、ETF、档位写入数据库,
+# 之后以数据库为准,可以在网页"设置"页里修改。
+
+host: 0.0.0.0
+port: 8000
+db_path: data/app.db
+
+# 回撤档位(距历史高点的回撤,百分比)与建议加仓比例(占你计划加仓资金的百分比)
+tiers:
+  - {drawdown: -10, add_pct: 10}
+  - {drawdown: -15, add_pct: 20}
+  - {drawdown: -20, add_pct: 30}
+  - {drawdown: -30, add_pct: 40}
+
+# 监控的指数。source 取值:
+#   zh_sina  A 股指数(新浪),symbol 如 sh000300 / sz399006
+#   us_sina  美股指数(新浪),symbol 如 .NDX / .INX
+# etfs 是你实际买入的场内 ETF,用来算买入盈亏。
+indices:
+  - id: csi300
+    name: 沪深300
+    source: zh_sina
+    symbol: sh000300
+    etfs:
+      - {code: "510300", name: 沪深300ETF}
+  - id: csi500
+    name: 中证500
+    source: zh_sina
+    symbol: sh000905
+    etfs:
+      - {code: "510500", name: 中证500ETF}
+  - id: chinext
+    name: 创业板指
+    source: zh_sina
+    symbol: sz399006
+    etfs:
+      - {code: "159915", name: 创业板ETF}
+  - id: sse
+    name: 上证指数
+    source: zh_sina
+    symbol: sh000001
+    etfs: []
+  - id: szse
+    name: 深证成指
+    source: zh_sina
+    symbol: sz399001
+    etfs: []
+  - id: sse50
+    name: 上证50
+    source: zh_sina
+    symbol: sh000016
+    etfs:
+      - {code: "510050", name: 上证50ETF}
+  - id: star50
+    name: 科创50
+    source: zh_sina
+    symbol: sh000688
+    etfs:
+      - {code: "588000", name: 科创50ETF}
+  - id: csi1000
+    name: 中证1000
+    source: zh_sina
+    symbol: sh000852
+    etfs:
+      - {code: "512100", name: 中证1000ETF}
+  - id: ndx100
+    name: 纳斯达克100
+    source: us_sina
+    symbol: .NDX
+    etfs:
+      - {code: "513100", name: 纳指ETF}
+      - {code: "159941", name: 纳指ETF广发}
+  - id: spx500
+    name: 标普500
+    source: us_sina
+    symbol: .INX
+    etfs:
+      - {code: "513500", name: 标普500ETF}
+
+# 定时刷新(Asia/Shanghai)。A 股收盘后一次,美股收盘后(次日早晨)一次。
+schedule:
+  enabled: true
+  cn_close: "16:30"     # 周一至周五
+  us_close: "07:30"     # 周二至周六
+
+# 通知(默认关闭)。type: wecom(企业微信机器人) / feishu(飞书机器人) / generic(POST JSON)
+notify:
+  enabled: false
+  type: wecom
+  webhook: ""

@@ -1,0 +1,598 @@
+"use strict";
+/* 回撤追踪与买入盈亏 - 前端(原生 JS + ECharts,无构建步骤)。A 股习惯:红涨绿跌。 */
+
+const $app = document.getElementById("app");
+let chart = null;
+
+// ---------- 工具 ----------
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const isNum = v => typeof v === "number" && isFinite(v);
+const num = (v, d = 2) => isNum(v) ? v.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
+const pct = (v, d = 2) => isNum(v) ? (v > 0 ? "+" : "") + v.toFixed(d) + "%" : "—";
+const money = v => isNum(v) ? (v > 0 ? "+" : "") + num(v) : "—";
+const cls = v => !isNum(v) || v === 0 ? "" : v > 0 ? "up" : "down";
+const pnlHtml = (v, p) => isNum(v) ? `<span class="${cls(v)}">${money(v)}${isNum(p) ? ` <small>(${pct(p)})</small>` : ""}</span>` : "—";
+
+function toast(msg, kind = "") {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.className = "toast " + kind;
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add("hidden"), 3500);
+}
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: {} };
+  if (opts.json !== undefined) { init.body = JSON.stringify(opts.json); init.headers["Content-Type"] = "application/json"; }
+  if (opts.text !== undefined) { init.body = opts.text; init.headers["Content-Type"] = "text/csv"; }
+  const r = await fetch(path, init);
+  let data = null;
+  try { data = await r.json(); } catch (_) { /* 非 JSON */ }
+  if (!r.ok) {
+    const d = data && data.detail;
+    throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : `请求失败 ${r.status}`);
+  }
+  return data;
+}
+
+function tierLevel(tiers, tier) {
+  if (!tier) return 0;
+  const sorted = [...tiers].sort((a, b) => b.drawdown - a.drawdown);
+  return Math.min(4, sorted.findIndex(t => t.drawdown === tier.drawdown) + 1);
+}
+
+// ---------- 刷新 ----------
+async function loadStatus() {
+  try {
+    const s = await api("/api/status");
+    const el = document.getElementById("refresh-status");
+    const lr = s.last_refresh;
+    if (!lr) { el.textContent = "尚未刷新行情"; return; }
+    const fail = (lr.results || []).filter(r => !r.ok).length;
+    el.innerHTML = `上次刷新 ${esc(lr.time)}` + (fail ? ` · <span class="up">${fail} 项失败</span>` : "");
+    el.title = (lr.results || []).filter(r => !r.ok).map(r => `${r.code}: ${r.error}`).join("\n");
+  } catch (_) { /* 忽略 */ }
+}
+
+document.getElementById("btn-refresh").addEventListener("click", async e => {
+  const b = e.target; b.disabled = true; b.textContent = "刷新中…";
+  try {
+    const r = await api("/api/refresh", { method: "POST" });
+    if (r.busy) toast("已有刷新任务在进行,请稍后");
+    else {
+      const bad = r.results.filter(x => !x.ok);
+      toast(bad.length ? `完成,但 ${bad.length} 项失败:${bad.map(x => x.code).join("、")}` : "行情已更新", bad.length ? "err" : "ok");
+    }
+    await loadStatus(); route();
+  } catch (err) { toast(err.message, "err"); }
+  finally { b.disabled = false; b.textContent = "刷新行情"; }
+});
+
+// ---------- 仪表盘 ----------
+async function viewDashboard() {
+  $app.innerHTML = `<div class="empty">加载中…</div>`;
+  const d = await api("/api/dashboard");
+  const t = d.total;
+  const hasPos = t.buy_count > 0;
+  let html = "";
+  if (hasPos) {
+    html += `<div class="panel"><div class="stats">
+      <div class="stat"><div class="label">持仓成本</div><div class="val">${num(t.cost)}</div></div>
+      <div class="stat"><div class="label">持仓市值</div><div class="val">${num(t.market_value)}</div></div>
+      <div class="stat"><div class="label">ETF 浮动盈亏</div><div class="val">${pnlHtml(t.float_pnl, t.float_pnl_pct)}</div></div>
+      <div class="stat"><div class="label">指数口径浮动盈亏</div><div class="val">${pnlHtml(t.index_pnl, t.index_pnl_pct)}</div></div>
+      <div class="stat"><div class="label">偏差(ETF-指数)</div><div class="val">${pnlHtml(t.deviation)}</div></div>
+      <div class="stat"><div class="label">已实现(ETF)</div><div class="val">${pnlHtml(t.realized_etf)}</div></div>
+    </div></div>`;
+  }
+  const tierText = d.tiers.map(x => `${x.drawdown}%→加${x.add_pct}%`).join(" / ") || "未设置";
+  html += `<div class="muted small" style="margin-bottom:10px">按距历史高点回撤从深到浅排序 · 回撤档位:${esc(tierText)}</div><div class="grid">`;
+  for (const c of d.cards) html += cardHtml(c, d.tiers);
+  html += `</div>`;
+  if (!d.cards.length) html = `<div class="empty">还没有监控的指数,请到「设置」添加。</div>`;
+  $app.innerHTML = html;
+}
+
+function cardHtml(c, tiers) {
+  const a = c.analysis, idx = c.index;
+  if (!a) {
+    return `<a class="card tier-0" href="#/index/${esc(idx.id)}"><div class="name">${esc(idx.name)}</div>
+      <div class="muted" style="margin-top:12px">暂无行情数据,请点击右上角「刷新行情」。</div></a>`;
+  }
+  const lvl = tierLevel(tiers, a.tier);
+  const nxt = a.next_tier;
+  const ratio = nxt ? Math.min(100, Math.max(0, a.drawdown / nxt.drawdown * 100)) : 100;
+  const badge = a.tier ? `<span class="badge">触发 ${a.tier.drawdown}% 档 · 建议加仓 ${a.tier.add_pct}%</span>`
+                       : `<span class="badge" style="background:#9aa5b1">未触发加仓档</span>`;
+  let pos = "";
+  for (const e of c.etfs) {
+    const p = e.position;
+    if (!p || !p.buy_count) {
+      pos += `<div class="muted small">${esc(e.name)} ${esc(e.code)} · 现价 ${num(e.latest_price, 3)} · 暂无买入</div>`;
+      continue;
+    }
+    pos += `<div style="margin-top:6px"><b>${esc(e.name)}</b> <span class="muted">${esc(e.code)} · 现价 ${num(e.latest_price, 3)}</span>
+      <div class="kv">
+        <span>持仓 / 成本</span><span>${num(p.qty, 0)} 份 / ${num(p.cost)}</span>
+        <span>ETF 浮盈</span><span>${pnlHtml(p.float_pnl, p.float_pnl_pct)}</span>
+        <span>指数口径浮盈</span><span>${pnlHtml(p.index_pnl, p.index_pnl_pct)}</span>
+        <span>较上次买入(${esc(p.last_buy_date || "")})</span><span>ETF ${pct(p.vs_last_buy_pct)} · 指数 ${pct(p.index_vs_last_buy_pct)}</span>
+        <span>较平均成本</span><span>ETF ${pct(p.vs_avg_cost_pct)}</span>
+      </div></div>`;
+  }
+  return `<a class="card tier-${lvl}" href="#/index/${esc(idx.id)}">
+    <div class="head"><span class="name">${esc(idx.name)}</span><span class="muted small">${esc(a.last_date)}</span></div>
+    <div class="dd ${a.drawdown < 0 ? "down" : ""}">${pct(a.drawdown)}</div>
+    ${badge}
+    <div class="bar" title="距下一档进度"><i style="width:${ratio}%"></i></div>
+    <div class="muted small">${nxt ? `距 ${nxt.drawdown}% 档还差 ${a.to_next_tier.toFixed(2)} 个百分点` : "已触发最深一档"}</div>
+    <div class="kv">
+      <span>最新点位</span><span>${num(a.last_close)}</span>
+      <span>历史高点</span><span>${num(a.ath_close)} (${esc(a.ath_date)})</span>
+      <span>距近 1 年高点</span><span>${pct(a.drawdown_1y)}</span>
+      <span>历史最大回撤</span><span>${pct(a.max_drawdown)}</span>
+      <span>距高点已过</span><span>${a.days_since_ath} 天 / ${a.trading_days_since_ath} 个交易日</span>
+      <span>数据起点</span><span>${esc(a.history_start)}</span>
+    </div>
+    <div class="sub">${pos}</div></a>`;
+}
+
+// ---------- 指数详情 ----------
+async function viewIndex(id) {
+  $app.innerHTML = `<div class="empty">加载中…</div>`;
+  const d = await api("/api/indices/" + encodeURIComponent(id));
+  const a = d.analysis;
+  let html = `<div class="crumb"><a href="#/">← 返回仪表盘</a></div>
+    <h2 style="margin-top:0">${esc(d.index.name)} <span class="muted small">${esc(d.index.source)} · ${esc(d.index.symbol)}</span></h2>`;
+  if (!a) { $app.innerHTML = html + `<div class="empty">暂无行情数据,请点击右上角「刷新行情」。</div>`; return; }
+  const tierTxt = a.tier ? `触发 ${a.tier.drawdown}% 档,建议加仓 ${a.tier.add_pct}%` : "未触发加仓档";
+  html += `<div class="panel"><div class="stats">
+    <div class="stat"><div class="label">最新点位(${esc(a.last_date)})</div><div class="val">${num(a.last_close)}</div></div>
+    <div class="stat"><div class="label">距历史高点</div><div class="val down">${pct(a.drawdown)}</div></div>
+    <div class="stat"><div class="label">历史高点</div><div class="val">${num(a.ath_close)}</div><div class="small muted">${esc(a.ath_date)}</div></div>
+    <div class="stat"><div class="label">距近 1 年高点</div><div class="val">${pct(a.drawdown_1y)}</div></div>
+    <div class="stat"><div class="label">最大回撤</div><div class="val">${pct(a.max_drawdown)}</div><div class="small muted">${esc(a.max_dd_peak_date)} → ${esc(a.max_dd_trough_date)}</div></div>
+    <div class="stat"><div class="label">加仓档位</div><div class="val" style="font-size:15px">${esc(tierTxt)}</div></div>
+  </div></div>
+  <div class="panel"><div class="toolbar">
+    <button class="btn sm" data-range="1">近 1 年</button><button class="btn sm" data-range="3">近 3 年</button>
+    <button class="btn sm" data-range="5">近 5 年</button><button class="btn sm" data-range="0">全部</button>
+    <span class="muted small">图中圆点为你的买入点(按买入日指数点位);下方虚线为回撤档位。数据起点 ${esc(a.history_start)}</span></div>
+    <div id="chart" class="chart"></div></div>`;
+  html += `<h2>持仓与盈亏</h2>` + positionTable(d.etfs);
+  html += `<h2>关联 ETF 的交易记录</h2>` + tradeTable(d.trades, { readonly: true });
+  $app.innerHTML = html;
+  drawChart(d);
+  $app.querySelectorAll("[data-range]").forEach(b => b.addEventListener("click", () => zoomRange(d, +b.dataset.range)));
+}
+
+function zoomRange(d, years) {
+  if (!chart) return;
+  const n = d.dates.length;
+  if (!years) { chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 }); return; }
+  const last = new Date(d.dates[n - 1]); last.setFullYear(last.getFullYear() - years);
+  const cut = last.toISOString().slice(0, 10);
+  let i = d.dates.findIndex(x => x >= cut); if (i < 0) i = 0;
+  chart.dispatchAction({ type: "dataZoom", start: i / (n - 1) * 100, end: 100 });
+}
+
+function drawChart(d) {
+  if (chart) { chart.dispose(); chart = null; }
+  chart = echarts.init(document.getElementById("chart"));
+  const buys = d.trades.filter(t => t.side === "buy" && isNum(t.index_buy_close));
+  const priceMarks = buys.map(t => ({ value: [t.index_buy_date, t.index_buy_close], t }));
+  const ddMarks = buys.filter(t => isNum(t.dd_at_buy)).map(t => ({ value: [t.index_buy_date, t.dd_at_buy], t }));
+  const tipBuy = p => { const t = p.data.t; return `买入 ${esc(t.date)} ${esc(t.etf_code)}<br>ETF 价 ${num(t.price, 3)} × ${num(t.qty, 0)}<br>指数点位 ${num(t.index_buy_close)}<br>当时回撤 ${pct(t.dd_at_buy)}`; };
+  const tierLines = d.tiers.map(t => ({ yAxis: t.drawdown, name: t.drawdown + "%",
+    label: { formatter: `${t.drawdown}% 加${t.add_pct}%`, position: "insideEndTop" } }));
+  const n = d.dates.length;
+  const startIdx = Math.max(0, n - 252 * 5);
+  chart.setOption({
+    animation: false,
+    axisPointer: { link: [{ xAxisIndex: "all" }] },
+    tooltip: { trigger: "axis", confine: true,
+      formatter: ps => {
+        const it = ps.filter(p => p.seriesName === "指数" || p.seriesName === "回撤");
+        const marks = ps.filter(p => p.data && p.data.t).map(tipBuy);
+        if (!it.length) return marks.join("<hr>");
+        return `${it[0].axisValue}<br>` + it.map(p => `${p.seriesName}: ${p.seriesName === "回撤" ? pct(p.value) : num(p.value)}`).join("<br>") +
+          (marks.length ? "<hr>" + marks.join("<hr>") : "");
+      } },
+    grid: [{ left: 64, right: 24, top: 20, height: "48%" }, { left: 64, right: 24, top: "68%", height: "20%" }],
+    xAxis: [{ type: "category", data: d.dates, gridIndex: 0, axisLabel: { show: false }, boundaryGap: false },
+            { type: "category", data: d.dates, gridIndex: 1, boundaryGap: false }],
+    yAxis: [{ type: "log", gridIndex: 0, scale: true, name: "点位(对数)", splitLine: { lineStyle: { color: "#eef0f3" } } },
+            { type: "value", gridIndex: 1, max: 0, axisLabel: { formatter: "{value}%" }, splitLine: { lineStyle: { color: "#eef0f3" } } }],
+    dataZoom: [{ type: "inside", xAxisIndex: [0, 1], startValue: startIdx, endValue: n - 1 },
+               { type: "slider", xAxisIndex: [0, 1], bottom: 6, height: 18, startValue: startIdx, endValue: n - 1 }],
+    series: [
+      { name: "指数", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.closes, showSymbol: false, lineStyle: { width: 1.5, color: "#2f6fed" } },
+      { name: "买入点", type: "scatter", xAxisIndex: 0, yAxisIndex: 0, data: priceMarks, symbolSize: 11, itemStyle: { color: "#d93025", borderColor: "#fff", borderWidth: 1.5 }, z: 5 },
+      { name: "回撤", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: d.drawdowns, showSymbol: false,
+        lineStyle: { width: 1, color: "#e8710a" }, areaStyle: { color: "rgba(232,113,10,.18)" },
+        markLine: { symbol: "none", silent: true, lineStyle: { type: "dashed", color: "#c5221f" }, data: tierLines } },
+      { name: "买入回撤", type: "scatter", xAxisIndex: 1, yAxisIndex: 1, data: ddMarks, symbolSize: 10, itemStyle: { color: "#d93025", borderColor: "#fff", borderWidth: 1.5 }, z: 5 },
+    ],
+  });
+  window.onresize = () => chart && chart.resize();
+}
+
+function positionTable(etfs) {
+  const rows = etfs.filter(e => e.position && e.position.buy_count);
+  if (!rows.length) return `<div class="panel empty">还没有关联 ETF 的买入记录。</div>`;
+  let h = `<div class="panel scroll"><table><thead><tr><th class="left">ETF</th><th>现价</th><th>持仓</th><th>成本</th><th>平均成本价</th><th>市值</th>
+    <th>ETF 浮盈</th><th>指数口径浮盈</th><th>偏差</th><th>较上次买入(ETF/指数)</th><th>较平均成本</th><th>已实现 ETF/指数</th></tr></thead><tbody>`;
+  for (const e of rows) {
+    const p = e.position;
+    h += `<tr><td class="left">${esc(e.name)} <span class="muted">${esc(e.code)}</span></td><td>${num(e.latest_price, 3)}</td>
+      <td>${num(p.qty, 0)}</td><td>${num(p.cost)}</td><td>${num(p.avg_cost, 3)}</td><td>${num(p.market_value)}</td>
+      <td>${pnlHtml(p.float_pnl, p.float_pnl_pct)}</td><td>${pnlHtml(p.index_pnl, p.index_pnl_pct)}</td><td>${pnlHtml(p.deviation)}</td>
+      <td>${pct(p.vs_last_buy_pct)} / ${pct(p.index_vs_last_buy_pct)}</td><td>${pct(p.vs_avg_cost_pct)}</td>
+      <td>${pnlHtml(p.realized_etf)} / ${pnlHtml(p.realized_index)}</td></tr>`;
+  }
+  return h + `</tbody></table></div>`;
+}
+
+// ---------- 交易记录 ----------
+// 指数点位来源标记:手填 / 按成交价折算(估算);参考收盘不标记
+const srcTag = t => t.index_point_src === "manual" ? ' <small class="muted">手填</small>'
+  : t.index_point_src === "est" ? ' <small class="muted" title="参考日指数收盘 × 成交价 ÷ 同日 ETF 收盘">折算</small>' : "";
+
+function tradeTable(trades, { readonly = false } = {}) {
+  if (!trades.length) return `<div class="panel empty">暂无交易记录。</div>`;
+  const sorted = [...trades].sort((a, b) => (b.date + String(b.id).padStart(9, "0")).localeCompare(a.date + String(a.id).padStart(9, "0")));
+  let h = `<div class="panel scroll"><table><thead><tr><th class="left">日期</th><th class="left">ETF</th><th>方向</th><th>价格</th><th>数量</th><th>手续费</th><th>剩余</th>
+    <th>ETF 浮盈</th><th>指数点位(买入日→现在)</th><th>指数口径浮盈</th><th>偏差</th><th>买入时指数回撤</th><th>已实现 ETF/指数</th><th class="left">备注</th>${readonly ? "" : "<th>操作</th>"}</tr></thead><tbody>`;
+  for (const t of sorted) {
+    const buy = t.side === "buy";
+    h += `<tr><td class="left">${esc(t.date)}</td><td class="left">${esc(t.etf_name || "")} <span class="muted">${esc(t.etf_code)}</span>${t.index_name ? `<div class="muted small">→ ${esc(t.index_name)}</div>` : ""}</td>
+      <td><span class="tag ${t.side}">${buy ? "买入" : "卖出"}</span></td><td>${num(t.price, 3)}</td><td>${num(t.qty, 0)}</td><td>${num(t.fee)}</td>
+      <td>${buy ? num(t.rem_qty, 0) : "—"}</td>
+      <td>${buy ? pnlHtml(t.float_pnl, t.float_pnl_pct) : "—"}</td>
+      <td>${buy ? `${num(t.index_buy_close)}${srcTag(t)} → ${num(t.index_now_close)} <small class="${cls(t.index_ret_pct)}">(${pct(t.index_ret_pct)})</small>` : (isNum(t.index_buy_close) ? `卖出点位 ${num(t.index_buy_close)}${srcTag(t)}` : "—")}</td>
+      <td>${buy ? pnlHtml(t.index_pnl) : "—"}</td><td>${buy ? pnlHtml(t.deviation) : "—"}</td>
+      <td>${isNum(t.dd_at_buy) ? pct(t.dd_at_buy) : "—"}</td>
+      <td>${(t.realized_etf || t.realized_index) ? `${pnlHtml(t.realized_etf)} / ${pnlHtml(t.realized_index)}` : "—"}</td>
+      <td class="left">${esc(t.note)}</td>
+      ${readonly ? "" : `<td><button class="btn sm" data-edit="${t.id}">编辑</button> <button class="btn sm danger" data-del="${t.id}">删除</button></td>`}</tr>`;
+  }
+  return h + `</tbody></table></div>`;
+}
+
+// 操作记录与恢复:每次新增/修改/删除都有完整记录(只增,不可删);误删的交易在这里一键恢复
+function logPanel(log, bk) {
+  const actName = { insert: "新增", update: "修改", delete: "删除" };
+  const sideName = s => (s === "buy" ? "买入" : "卖出");
+  const brief = e => {
+    const d = e.action === "update" ? e.data.new : e.data;
+    let s = `${esc(d.date)} ${sideName(d.side)} ${num(d.qty, 0)} 份 @ ${num(d.price, 3)}` + (d.fee ? ` 手续费 ${num(d.fee)}` : "") + (d.note ? ` · ${esc(d.note)}` : "");
+    if (e.action === "update") {
+      const o = e.data.old, ch = [];
+      for (const [k, label] of [["date", "日期"], ["side", "方向"], ["price", "价格"], ["qty", "数量"], ["fee", "手续费"], ["note", "备注"], ["index_point", "指数点位"], ["etf_code", "ETF"]]) {
+        if (o[k] !== d[k]) ch.push(`${label} ${esc(o[k] ?? "—")} → ${esc(d[k] ?? "—")}`);
+      }
+      if (ch.length) s += `<div class="muted small">改动:${ch.join(";")}</div>`;
+    }
+    return s;
+  };
+  const latest = bk.items[0];
+  let h = `<h2>操作记录与恢复</h2><div class="panel scroll">
+    <div class="muted small" style="margin-bottom:8px">每次新增、修改、删除交易都会完整记录在这里(只增,不能删改)。误删的交易可点「恢复」,会沿用原来的内容。
+      数据库每天 03:00 和每次启动时自动备份,共保留最近 ${bk.keep} 份${latest ? `,最近一份 ${esc(latest.time)}` : ""}(目录 ${esc(bk.dir)})。</div>`;
+  if (!log.length) return h + `<div class="empty" style="padding:16px">暂无操作记录。</div></div>`;
+  h += `<table><thead><tr><th class="left">时间</th><th class="left">操作</th><th class="left">ETF</th><th class="left">内容</th><th>操作</th></tr></thead><tbody>`;
+  for (const e of log) {
+    h += `<tr><td class="left">${esc(e.ts)}</td><td class="left"><span class="tag ${e.action === "delete" ? "sell" : "buy"}">${actName[e.action]}</span> <span class="muted small">#${e.trade_id}</span></td>
+      <td class="left">${esc(e.etf_name)} <span class="muted">${esc(e.etf_code)}</span></td><td class="left" style="white-space:normal">${brief(e)}</td>
+      <td>${e.restorable ? `<button class="btn sm primary" data-restore="${e.trade_id}">恢复</button>` : ""}</td></tr>`;
+  }
+  return h + `</tbody></table></div>`;
+}
+
+async function viewTrades() {
+  $app.innerHTML = `<div class="empty">加载中…</div>`;
+  const [st, td, tlog, bk] = await Promise.all([api("/api/settings"), api("/api/trades"), api("/api/trade-log?limit=30"), api("/api/backups")]);
+  const etfs = st.etfs, indices = st.indices;
+  const etfByCode = Object.fromEntries(etfs.map(e => [e.code, e]));
+  const idxNameOf = Object.fromEntries(indices.map(i => [i.id, i.name]));
+  const t = td.summary.total;
+  const today = new Date().toISOString().slice(0, 10);
+  let html = `<div class="panel"><div class="stats">
+      <div class="stat"><div class="label">持仓成本</div><div class="val">${num(t.cost)}</div></div>
+      <div class="stat"><div class="label">ETF 浮动盈亏</div><div class="val">${pnlHtml(t.float_pnl, t.float_pnl_pct)}</div></div>
+      <div class="stat"><div class="label">指数口径浮动盈亏</div><div class="val">${pnlHtml(t.index_pnl, t.index_pnl_pct)}</div></div>
+      <div class="stat"><div class="label">偏差(ETF-指数)</div><div class="val">${pnlHtml(t.deviation)}</div></div>
+      <div class="stat"><div class="label">已实现 ETF / 指数</div><div class="val">${pnlHtml(t.realized_etf)} / ${pnlHtml(t.realized_index)}</div></div>
+    </div></div>
+    <div class="panel"><h2 id="form-title" style="margin-top:0">新增交易</h2>
+    <form id="trade-form" class="row">
+      <label class="f">场内 ETF 代码<input type="text" name="etf_code" list="etf-list" maxlength="6" inputmode="numeric" pattern="\\d{6}" placeholder="如 513100" autocomplete="off" required style="width:110px"></label>
+      <datalist id="etf-list">${etfs.map(e => `<option value="${esc(e.code)}">${esc(e.name)} → ${esc(idxNameOf[e.index_id] || "")}</option>`).join("")}</datalist>
+      <label class="f">关联指数<select name="index_id" required style="width:150px"><option value="">请选择…</option>${indices.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></label>
+      <label class="f">ETF 名称(新代码可选)<input type="text" name="etf_name" style="width:130px"></label>
+      <label class="f">日期<input type="date" name="date" value="${today}" required></label>
+      <label class="f">方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label>
+      <label class="f">ETF 成交价(元/份)<input type="number" name="price" step="0.0001" min="0" required style="width:130px"></label>
+      <label class="f">买入时指数点位<input type="number" name="index_point" step="0.01" min="0" placeholder="自动取参考值" style="width:140px"></label>
+      <label class="f">数量(份)<input type="number" name="qty" step="1" min="0" placeholder="或填金额"></label>
+      <label class="f">金额(数量留空时按 100 份取整)<input type="number" name="amount" step="0.01" min="0" style="width:170px"></label>
+      <label class="f">手续费<input type="number" name="fee" step="0.01" min="0" value="0"></label>
+      <label class="f">备注<input type="text" name="note" class="wide"></label>
+      <button class="btn primary" type="submit">保存</button><button class="btn" type="button" id="btn-cancel-edit" style="display:none">取消编辑</button>
+    </form>
+    <div id="etf-hint" class="muted small" style="margin-top:8px">输入 ETF 代码:已登记的会自动带出关联指数;新代码请从下拉菜单选择它跟踪的指数,保存时自动拉取行情。保存后同时计算 ETF 盈亏和指数盈亏。</div>
+    <div id="point-hint" class="muted small" style="margin-top:4px"></div></div>
+    <div class="toolbar"><a class="btn" href="/api/trades/export.csv">导出 CSV</a>
+      <label class="btn">导入 CSV<input type="file" id="csv-file" accept=".csv,text/csv" style="display:none"></label>
+      <span class="muted small">CSV 表头:date, etf_code, side, price(ETF 成交价), qty(或 amount), fee, note, index_id(新 ETF 必填,即关联指数 id), index_point(成交时指数点位,可空), etf_name(可选);导入是整体事务,有错误整批不入库</span></div>`;
+  html += tradeTable(td.trades);
+  html += logPanel(tlog, bk);
+  if (!indices.length) html = `<div class="empty">还没有监控的指数,请先到「设置」添加指数。</div>`;
+  $app.innerHTML = html;
+  if (!indices.length) return;
+
+  const form = document.getElementById("trade-form");
+  const hint = document.getElementById("etf-hint");
+  const defaultHint = hint.textContent;
+  const pointHint = document.getElementById("point-hint");
+  let editing = null;
+  let locked = false;  // 当前代码是否已登记(关联指数和名称只读)
+  let pointDirty = false;  // 指数点位是否由你手填(否则保存时留空,由系统按参考收盘点位计算)
+  let refSeq = 0;
+
+  // 按「关联指数 + 日期」预填参考点位,你可以改成买入时的实际点位
+  async function refreshIndexRef() {
+    const iid = form.index_id.value, date = form.date.value, seq = ++refSeq;
+    if (!iid || !date) { if (!pointDirty) form.index_point.value = ""; pointHint.textContent = ""; return; }
+    const q = new URLSearchParams({ index_id: iid, date });
+    const code = form.etf_code.value.trim();
+    if (/^\d{6}$/.test(code)) q.set("etf_code", code);
+    if (form.price.value) q.set("price", form.price.value);
+    try {
+      const r = await api("/api/index-ref?" + q);
+      if (seq !== refSeq) return;  // 已有更新的请求
+      if (!pointDirty) form.index_point.value = isNum(r.point) ? r.point.toFixed(2) : "";
+      if (pointDirty) {
+        pointHint.textContent = "指数点位已手填:保存时按你填的点位算;清空输入框可恢复自动。";
+      } else if (r.src === "est") {
+        pointHint.innerHTML = `指数点位(按成交价折算,估算):${esc(r.index_name)} ${esc(r.date)} 收盘 <b>${num(r.close)}</b> × 成交价 ${num(+form.price.value, 3)} ÷ ${esc(r.etf_close_date)} ETF 收盘 ${num(r.etf_close, 3)} ≈ <b>${num(r.point)}</b>。` +
+          (r.prior_day ? "美股指数取买入日之前最近一个收盘,ETF 溢价波动会让折算有偏差;" : "") + "想更准确可改成你买入时的实际点位。";
+      } else if (r.src === "close") {
+        const why = !form.price.value ? "填入 ETF 成交价后会按比例折算" : !r.etf_known ? "该 ETF 还没有行情(保存后才会拉取),暂取参考收盘" : "该日期没有 ETF 行情可折算,暂取参考收盘";
+        pointHint.textContent = `指数点位(参考收盘):${r.index_name} ${r.date} 收盘 ${num(r.close)}。${why};想更准确可手填。`;
+      } else {
+        pointHint.textContent = `没有 ${r.index_name} 在该日期之前的行情,请手填买入时的指数点位,或先刷新行情。`;
+      }
+    } catch (_) { /* 预填失败不影响手填 */ }
+  }
+  let priceTimer = null;
+  form.price.addEventListener("input", () => { clearTimeout(priceTimer); priceTimer = setTimeout(refreshIndexRef, 200); });
+  form.index_point.addEventListener("input", () => { pointDirty = form.index_point.value !== ""; refreshIndexRef(); });
+  form.index_id.addEventListener("change", refreshIndexRef);
+  form.date.addEventListener("change", refreshIndexRef);
+
+  // 新代码:按代码查 ETF 名称并填入「ETF 名称」(你自己改过名称就不覆盖)
+  let nameSeq = 0, nameDirty = false, lastLookup = "";
+  form.etf_name.addEventListener("input", () => { nameDirty = form.etf_name.value !== ""; });
+  async function lookupName(code) {
+    const seq = ++nameSeq;
+    if (!nameDirty) form.etf_name.value = "";  // 先清掉上一个代码自动填的名称,避免新代码查不到时残留旧名称
+    hint.textContent = `新 ETF ${code}:正在查询名称…`;
+    try {
+      const r = await api("/api/etf-info?code=" + code);
+      if (seq !== nameSeq || locked || form.etf_code.value.trim() !== code) return;  // 输入已变化
+      if (r.name && !nameDirty) form.etf_name.value = r.name;
+      const nm = form.etf_name.value.trim();
+      hint.innerHTML = (r.name ? `新 ETF:<b>${esc(r.name)}</b>(${code})。` : `新 ETF ${code}:没查到名称,可在「ETF 名称」手动填写(不填则用代码)。`) +
+        (nm && r.name && nm !== r.name ? `将使用你填的名称「${esc(nm)}」。` : "") +
+        "请在「关联指数」里选择它跟踪的指数,保存时会自动拉取该 ETF 的行情。";
+    } catch (_) {
+      if (seq === nameSeq) hint.textContent = `新 ETF ${code}:名称查询失败,可手动填写名称。请选择关联指数,保存时会自动拉取行情。`;
+    }
+  }
+
+  // 代码已登记 -> 自动带出并锁定关联指数;新代码 -> 允许自己选
+  const syncEtf = () => {
+    const code = form.etf_code.value.trim();
+    const known = etfByCode[code];
+    if (known) {
+      nameSeq++; nameDirty = false;  // 作废进行中的名称查询
+      form.index_id.value = known.index_id; form.etf_name.value = known.name;
+      form.index_id.disabled = form.etf_name.disabled = true; locked = true;
+      hint.innerHTML = `已登记:<b>${esc(known.name)}</b> → 关联指数「${esc(idxNameOf[known.index_id] || known.index_id)}」。保存后同时计算 ETF 与该指数两套盈亏。`;
+      refreshIndexRef();
+      return;
+    }
+    if (locked) { form.index_id.value = ""; form.etf_name.value = ""; nameDirty = false; lastLookup = ""; }
+    form.index_id.disabled = form.etf_name.disabled = false; locked = false;
+    if (/^\d{6}$/.test(code)) {
+      if (code !== lastLookup) { lastLookup = code; lookupName(code); }  // input 和 change 都会触发,同一代码只查一次
+    } else {
+      nameSeq++; lastLookup = "";
+      if (!nameDirty) form.etf_name.value = "";  // 代码改了,清掉上一个代码自动填的名称
+      hint.textContent = defaultHint;
+    }
+    refreshIndexRef();
+  };
+  form.etf_code.addEventListener("input", syncEtf);
+  form.etf_code.addEventListener("change", syncEtf);
+
+  const reset = () => { editing = null; pointDirty = false; nameDirty = false; lastLookup = ""; form.reset(); form.date.value = today; syncEtf();
+    document.getElementById("form-title").textContent = "新增交易";
+    document.getElementById("btn-cancel-edit").style.display = "none"; };
+  document.getElementById("btn-cancel-edit").addEventListener("click", reset);
+  form.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    // 被锁定(disabled)的控件不会进 FormData,所以逐项取值
+    const f = {};
+    for (const k of ["etf_code", "index_id", "etf_name", "date", "side", "price", "qty", "amount", "fee", "note"]) f[k] = form[k].value;
+    f.index_point = pointDirty ? form.index_point.value : "";  // 没手填就留空,由系统按参考收盘点位算
+    const btn = ev.submitter; const label = btn.textContent;
+    btn.disabled = true; btn.textContent = etfByCode[f.etf_code.trim()] ? "保存中…" : "拉取行情并保存…";
+    try {
+      await api(editing ? "/api/trades/" + editing : "/api/trades", { method: editing ? "PUT" : "POST", json: f });
+      toast("已保存", "ok"); viewTrades();
+    } catch (e) { toast(e.message, "err"); btn.disabled = false; btn.textContent = label; }
+  });
+  $app.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
+    const tr = td.trades.find(x => x.id === +b.dataset.edit); if (!tr) return;
+    editing = tr.id;
+    for (const k of ["etf_code", "date", "side", "price", "qty", "fee", "note"]) form[k].value = tr[k];
+    form.amount.value = "";
+    pointDirty = !!tr.index_point;                       // 之前手填过的点位保持手填
+    form.index_point.value = tr.index_point ? tr.index_point : "";
+    syncEtf();
+    document.getElementById("form-title").textContent = `编辑交易 #${tr.id}`;
+    document.getElementById("btn-cancel-edit").style.display = "";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }));
+  $app.querySelectorAll("[data-del]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("确定删除这笔交易?")) return;
+    try { await api("/api/trades/" + b.dataset.del, { method: "DELETE" }); toast("已删除", "ok"); viewTrades(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+  $app.querySelectorAll("[data-restore]").forEach(b => b.addEventListener("click", async () => {
+    try { await api("/api/trades/restore/" + b.dataset.restore, { method: "POST" }); toast("已恢复", "ok"); viewTrades(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+  document.getElementById("csv-file").addEventListener("change", async ev => {
+    const file = ev.target.files[0]; if (!file) return;
+    try {
+      const r = await api("/api/trades/import", { method: "POST", text: await file.text() });
+      toast(`已导入 ${r.imported} 笔`, "ok"); viewTrades();
+    } catch (e) { toast(e.message, "err"); }
+  });
+}
+
+// ---------- 设置 ----------
+async function viewSettings() {
+  $app.innerHTML = `<div class="empty">加载中…</div>`;
+  const s = await api("/api/settings");
+  const n = s.notify || {};
+  const idxName = Object.fromEntries(s.indices.map(i => [i.id, i.name]));
+  $app.innerHTML = `
+  <div class="panel"><h2 style="margin-top:0">回撤档位</h2>
+    <div class="muted small" style="margin-bottom:8px">回撤为距历史高点的百分比(负数)。建议加仓比例是占你计划加仓资金的百分比,仅作提示。</div>
+    <div id="tiers"></div>
+    <div class="toolbar" style="margin-top:8px"><button class="btn sm" id="tier-add">+ 增加一档</button><button class="btn primary sm" id="tier-save">保存档位</button></div></div>
+
+  <div class="panel"><h2 style="margin-top:0">监控指数</h2>
+    <div class="scroll"><table><thead><tr><th class="left">名称</th><th class="left">id</th><th class="left">数据源</th><th class="left">代码</th><th class="left">关联 ETF</th><th>操作</th></tr></thead><tbody>
+    ${s.indices.map(i => `<tr><td class="left">${esc(i.name)}</td><td class="left">${esc(i.id)}</td><td class="left">${esc(i.source)}</td><td class="left">${esc(i.symbol)}</td>
+      <td class="left">${s.etfs.filter(e => e.index_id === i.id).map(e => `${esc(e.name)} ${esc(e.code)} <a href="#" data-deletf="${esc(e.code)}" title="删除">×</a>`).join("、") || "—"}</td>
+      <td><button class="btn sm danger" data-delidx="${esc(i.id)}">删除</button></td></tr>`).join("")}
+    </tbody></table></div>
+    <form id="idx-form" class="row" style="margin-top:12px">
+      <label class="f">名称<input type="text" name="name" required placeholder="如 沪深300"></label>
+      <label class="f">id(英文)<input type="text" name="id" required placeholder="如 csi300"></label>
+      <label class="f">数据源<select name="source">${s.sources.map(x => `<option>${esc(x)}</option>`).join("")}</select></label>
+      <label class="f">代码<input type="text" name="symbol" required placeholder="sh000300 / .NDX"></label>
+      <button class="btn primary" type="submit">添加指数</button></form>
+    <form id="etf-form" class="row" style="margin-top:10px">
+      <label class="f">ETF 名称<input type="text" name="name" required></label>
+      <label class="f">ETF 代码(6 位)<input type="text" name="code" required maxlength="6" pattern="\\d{6}"></label>
+      <label class="f">关联指数<select name="index_id">${s.indices.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></label>
+      <button class="btn primary" type="submit">添加 ETF</button></form>
+    <div class="muted small" style="margin-top:6px">数据源:zh_sina 为 A 股指数(新浪),代码如 sh000300、sz399006;us_sina 为美股指数(新浪),代码如 .NDX、.INX。</div></div>
+
+  <div class="panel"><h2 style="margin-top:0">ETF 与关联指数</h2>
+    <div class="muted small" style="margin-bottom:8px">在「买入记录」页输入新 ETF 代码时会自动登记在这里。修改关联指数后,该 ETF 的全部历史交易会按新指数重新计算指数口径盈亏。</div>
+    <div class="scroll"><table><thead><tr><th class="left">ETF 名称</th><th class="left">代码</th><th class="left">关联指数</th><th>操作</th></tr></thead><tbody>
+    ${s.etfs.map(e => `<tr><td class="left"><input type="text" value="${esc(e.name)}" data-etfname="${esc(e.code)}" style="width:150px"></td><td class="left">${esc(e.code)}</td>
+      <td class="left"><select data-etfidx="${esc(e.code)}">${s.indices.map(i => `<option value="${esc(i.id)}" ${i.id === e.index_id ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></td>
+      <td><button class="btn sm" data-etfsave="${esc(e.code)}">保存</button> <button class="btn sm danger" data-etfdel="${esc(e.code)}">删除</button></td></tr>`).join("") || `<tr><td colspan="4" class="muted">暂无 ETF</td></tr>`}
+    </tbody></table></div></div>
+
+  <div class="panel"><h2 style="margin-top:0">加仓档位通知</h2>
+    <form id="notify-form" class="row">
+      <label class="f">启用<select name="enabled"><option value="0">关闭</option><option value="1" ${n.enabled ? "selected" : ""}>开启</option></select></label>
+      <label class="f">类型<select name="type">${[["wecom", "企业微信机器人"], ["feishu", "飞书机器人"], ["generic", "通用 JSON POST"]].map(([v, l]) => `<option value="${v}" ${n.type === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label class="f">Webhook 地址<input type="text" name="webhook" class="wide" style="width:420px" value="${esc(n.webhook || "")}"></label>
+      <button class="btn primary" type="submit">保存</button><button class="btn" type="button" id="notify-test">发送测试消息</button></form>
+    <div class="muted small" style="margin-top:6px">每次刷新行情后检查:某个指数新跌破更深一档时推送一次;回撤收窄到未触发任何档位后重置。</div></div>`;
+
+  const tiersEl = document.getElementById("tiers");
+  const tierRow = (t = { drawdown: -10, add_pct: 10 }) => {
+    const d = document.createElement("div"); d.className = "toolbar";
+    d.innerHTML = `<label class="f" style="flex-direction:row;align-items:center;gap:6px">回撤 <input type="number" step="0.5" max="-0.1" value="${t.drawdown}" data-k="drawdown">%</label>
+      <label class="f" style="flex-direction:row;align-items:center;gap:6px">建议加仓 <input type="number" step="1" min="0" value="${t.add_pct}" data-k="add_pct">%</label>
+      <button class="btn sm danger" type="button">删除</button>`;
+    d.querySelector("button").addEventListener("click", () => d.remove());
+    tiersEl.appendChild(d);
+  };
+  s.tiers.forEach(tierRow);
+  document.getElementById("tier-add").addEventListener("click", () => tierRow({ drawdown: -5, add_pct: 5 }));
+  document.getElementById("tier-save").addEventListener("click", async () => {
+    const tiers = [...tiersEl.children].map(r => ({ drawdown: +r.querySelector('[data-k="drawdown"]').value, add_pct: +r.querySelector('[data-k="add_pct"]').value }));
+    try { await api("/api/settings", { method: "PUT", json: { tiers } }); toast("档位已保存", "ok"); viewSettings(); }
+    catch (e) { toast(e.message, "err"); }
+  });
+
+  $app.querySelectorAll("[data-delidx]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm(`删除指数「${idxName[b.dataset.delidx]}」及其关联 ETF 和行情缓存?`)) return;
+    try { await api("/api/indices/" + b.dataset.delidx, { method: "DELETE" }); toast("已删除", "ok"); viewSettings(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+  $app.querySelectorAll("[data-deletf]").forEach(a => a.addEventListener("click", async ev => {
+    ev.preventDefault();
+    if (!confirm(`删除 ETF ${a.dataset.deletf}?`)) return;
+    try { await api("/api/etfs/" + a.dataset.deletf, { method: "DELETE" }); toast("已删除", "ok"); viewSettings(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+  $app.querySelectorAll("[data-etfsave]").forEach(b => b.addEventListener("click", async () => {
+    const code = b.dataset.etfsave;
+    const name = $app.querySelector(`[data-etfname="${code}"]`).value;
+    const index_id = $app.querySelector(`[data-etfidx="${code}"]`).value;
+    try { await api("/api/etfs/" + code, { method: "PUT", json: { name, index_id } }); toast("已保存", "ok"); viewSettings(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+  $app.querySelectorAll("[data-etfdel]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm(`删除 ETF ${b.dataset.etfdel}?`)) return;
+    try { await api("/api/etfs/" + b.dataset.etfdel, { method: "DELETE" }); toast("已删除", "ok"); viewSettings(); }
+    catch (e) { toast(e.message, "err"); }
+  }));
+  document.getElementById("idx-form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    const btn = ev.submitter; btn.disabled = true; btn.textContent = "拉取行情中…";
+    try {
+      const r = await api("/api/indices", { method: "POST", json: Object.fromEntries(new FormData(ev.target)) });
+      const f = (r.results || []).find(x => !x.ok);
+      toast(f ? `已添加,但行情拉取失败:${f.error}` : "已添加并拉取行情", f ? "err" : "ok"); viewSettings();
+    } catch (e) { toast(e.message, "err"); btn.disabled = false; btn.textContent = "添加指数"; }
+  });
+  document.getElementById("etf-form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    const btn = ev.submitter; btn.disabled = true; btn.textContent = "拉取行情中…";
+    try {
+      const r = await api("/api/etfs", { method: "POST", json: Object.fromEntries(new FormData(ev.target)) });
+      toast(r.ok ? "已添加并拉取行情" : `已添加,但行情拉取失败:${r.error}`, r.ok ? "ok" : "err"); viewSettings();
+    } catch (e) { toast(e.message, "err"); btn.disabled = false; btn.textContent = "添加 ETF"; }
+  });
+  const nf = document.getElementById("notify-form");
+  const notifyBody = () => { const f = Object.fromEntries(new FormData(nf)); return { notify: { enabled: f.enabled === "1", type: f.type, webhook: f.webhook } }; };
+  nf.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    try { await api("/api/settings", { method: "PUT", json: notifyBody() }); toast("已保存", "ok"); } catch (e) { toast(e.message, "err"); }
+  });
+  document.getElementById("notify-test").addEventListener("click", async () => {
+    try { await api("/api/settings", { method: "PUT", json: notifyBody() }); await api("/api/notify/test", { method: "POST" }); toast("测试消息已发送", "ok"); }
+    catch (e) { toast(e.message, "err"); }
+  });
+}
+
+// ---------- 路由 ----------
+async function route() {
+  const h = location.hash || "#/";
+  if (chart) { chart.dispose(); chart = null; }
+  let name = "dashboard";
+  try {
+    if (h.startsWith("#/index/")) await viewIndex(decodeURIComponent(h.slice(8)));
+    else if (h === "#/trades") { name = "trades"; await viewTrades(); }
+    else if (h === "#/settings") { name = "settings"; await viewSettings(); }
+    else await viewDashboard();
+  } catch (e) {
+    $app.innerHTML = `<div class="empty up">加载失败:${esc(e.message)}</div>`;
+  }
+  document.querySelectorAll(".topbar nav a").forEach(a => a.classList.toggle("active", a.dataset.route === name));
+}
+window.addEventListener("hashchange", route);
+loadStatus();
+route();

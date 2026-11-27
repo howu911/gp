@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>回撤追踪与买入盈亏</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">回撤追踪 · 买入盈亏</div>
+  <nav>
+    <a href="#/" data-route="dashboard">仪表盘</a>
+    <a href="#/trades" data-route="trades">买入记录</a>
+    <a href="#/settings" data-route="settings">设置</a>
+  </nav>
+  <div class="spacer"></div>
+  <span id="refresh-status" class="muted small"></span>
+  <button id="btn-refresh" class="btn">刷新行情</button>
+</header>
+<div id="toast" class="toast hidden"></div>
+<main id="app"></main>
+<script src="/static/vendor/echarts.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
