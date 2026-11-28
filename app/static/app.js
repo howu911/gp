@@ -67,6 +67,7 @@ document.getElementById("btn-refresh").addEventListener("click", async e => {
 });
 
 // ---------- 仪表盘 ----------
+const unlinkedNote = t => t.unlinked_etfs ? `<div class="muted small" style="margin-top:8px">指数口径盈亏与偏差只统计关联了指数的 ETF;另有 ${t.unlinked_etfs} 只没有关联指数的 ETF(如黄金),只计入 ETF 盈亏。</div>` : "";
 async function viewDashboard() {
   $app.innerHTML = `<div class="empty">加载中…</div>`;
   const d = await api("/api/dashboard");
@@ -81,15 +82,20 @@ async function viewDashboard() {
       <div class="stat"><div class="label">指数口径浮动盈亏</div><div class="val">${pnlHtml(t.index_pnl, t.index_pnl_pct)}</div></div>
       <div class="stat"><div class="label">偏差(ETF-指数)</div><div class="val">${pnlHtml(t.deviation)}</div></div>
       <div class="stat"><div class="label">已实现(ETF)</div><div class="val">${pnlHtml(t.realized_etf)}</div></div>
-    </div></div>`;
+    </div>${unlinkedNote(t)}</div>`;
   }
   const tierText = d.tiers.map(x => `${x.drawdown}%→加${x.add_pct}%`).join(" / ") || "未设置";
   html += `<div class="muted small" style="margin-bottom:10px">按距历史高点回撤从深到浅排序 · 回撤档位:${esc(tierText)}</div><div class="grid">`;
   for (const c of d.cards) html += cardHtml(c, d.tiers);
   html += `</div>`;
   if (!d.cards.length) html = `<div class="empty">还没有监控的指数,请到「设置」添加。</div>`;
+  if (d.unlinked_etfs.length || d.hidden_unlinked) {
+    html += `<h2>未关联指数的 ETF</h2><div class="muted small" style="margin-bottom:10px">黄金、债券等没有对应指数的 ETF,只计算 ETF 盈亏。</div><div class="grid">` +
+      d.unlinked_etfs.map(etfCardHtml).join("") + `</div>` +
+      (d.hidden_unlinked ? `<div class="muted small" style="margin-top:8px">另有 ${d.hidden_unlinked} 只未关联指数的 ETF 已隐藏,可在「设置」页重新显示。</div>` : "");
+  }
   $app.innerHTML = html;
-  if (d.cards.length) { fillQuotes(); startLive(fillQuotes); }   // 卡片先出来,当日涨跌异步补上,之后每 30 秒更新
+  if (d.cards.length || d.unlinked_etfs.length) { fillQuotes(); startLive(fillQuotes); }   // 卡片先出来,当日涨跌异步补上,之后每 30 秒更新
 }
 
 // ---------- 当日涨跌 / 分时 ----------
@@ -172,6 +178,20 @@ function drawIntraday(d, dg) {
   });
 }
 
+// 没有关联指数的 ETF 卡片:只有 ETF 口径,点进去看分时、持仓和交易
+function etfCardHtml(e) {
+  const p = e.position && e.position.buy_count ? e.position : null;
+  const kv = p ? `<div class="kv">
+      <span>持仓 / 成本</span><span>${num(p.qty, 0)} 份 / ${num(p.cost)}</span>
+      <span>ETF 浮盈</span><span>${pnlHtml(p.float_pnl, p.float_pnl_pct)}</span>
+      <span>较上次买入(${esc(p.last_buy_date || "")})</span><span>${pct(p.vs_last_buy_pct)}</span>
+      <span>较平均成本</span><span>${pct(p.vs_avg_cost_pct)}</span></div>` : `<div class="muted small" style="margin-top:8px">暂无买入记录</div>`;
+  return `<a class="card tier-0" href="#/etf/${esc(e.code)}">
+    <div class="head"><span class="name">${esc(e.name)}</span><span class="muted small">${esc(e.code)}</span></div>
+    <div class="dd">${num(e.latest_price, 3)}</div>
+    <div class="today-row"><span class="today" data-qetf="${esc(e.code)}"></span></div>${kv}</a>`;
+}
+
 function cardHtml(c, tiers) {
   const a = c.analysis, idx = c.index;
   if (!a) {
@@ -215,6 +235,35 @@ function cardHtml(c, tiers) {
       <span>数据起点</span><span>${esc(a.history_start)}</span>
     </div>
     <div class="sub">${pos}${c.hidden_etfs ? `<div class="muted small" style="margin-top:6px">另有 ${c.hidden_etfs} 只 ETF 已隐藏(点进去管理)</div>` : ""}</div></a>`;
+}
+
+// ---------- 没有关联指数的 ETF 详情 ----------
+async function viewEtf(code) {
+  $app.innerHTML = `<div class="empty">加载中…</div>`;
+  const d = await api("/api/etfs/" + encodeURIComponent(code) + "/detail");
+  const e = d.etf, p = e.position && e.position.buy_count ? e.position : null;
+  let html = `<div class="crumb"><a href="#/">← 返回仪表盘</a></div>
+    <h2 style="margin-top:0">${esc(e.name)} <span class="muted small">${esc(e.code)} · ${d.index ? `关联 <a href="#/index/${esc(d.index.id)}">${esc(d.index.name)}</a>` : "不关联指数,只计算 ETF 盈亏"}</span></h2>`;
+  html += p ? `<div class="panel"><div class="stats">
+      <div class="stat"><div class="label">现价</div><div class="val">${num(e.latest_price, 3)}</div></div>
+      <div class="stat"><div class="label">持仓 / 成本</div><div class="val">${num(p.qty, 0)} 份 / ${num(p.cost)}</div></div>
+      <div class="stat"><div class="label">平均成本价</div><div class="val">${num(p.avg_cost, 3)}</div></div>
+      <div class="stat"><div class="label">市值</div><div class="val">${num(p.market_value)}</div></div>
+      <div class="stat"><div class="label">ETF 浮动盈亏</div><div class="val">${pnlHtml(p.float_pnl, p.float_pnl_pct)}</div></div>
+      <div class="stat"><div class="label">较上次买入</div><div class="val">${pct(p.vs_last_buy_pct)}</div></div>
+      <div class="stat"><div class="label">较平均成本</div><div class="val">${pct(p.vs_avg_cost_pct)}</div></div>
+      <div class="stat"><div class="label">已实现(ETF)</div><div class="val">${pnlHtml(p.realized_etf)}</div></div>
+    </div></div>` : `<div class="panel muted">还没有这只 ETF 的买入记录。</div>`;
+  html += `<h2>当日分时</h2><div class="panel"><div id="it-info" class="muted small" style="margin-bottom:6px">加载中…</div><div id="ichart" class="chart ichart"></div></div>
+    <h2>交易记录</h2>` + tradeTable(d.trades, { readonly: true }) +
+    `<div class="toolbar"><button class="btn" id="btn-hide-etf">在仪表盘隐藏此 ETF</button><span class="muted small">只是隐藏展示,交易记录和盈亏不变,可在「设置」页重新显示。</span></div>`;
+  $app.innerHTML = html;
+  document.getElementById("btn-hide-etf").addEventListener("click", async () => {
+    try { await api("/api/etfs/" + encodeURIComponent(code), { method: "PUT", json: { show: false } }); toast("已隐藏", "ok"); location.hash = "#/"; }
+    catch (err) { toast(err.message, "err"); }
+  });
+  loadIntraday("etf", code);
+  startLive(() => loadIntraday("etf", code, true));
 }
 
 // ---------- 指数详情 ----------
@@ -474,28 +523,28 @@ async function viewTrades() {
       <div class="stat"><div class="label">指数口径浮动盈亏</div><div class="val">${pnlHtml(t.index_pnl, t.index_pnl_pct)}</div></div>
       <div class="stat"><div class="label">偏差(ETF-指数)</div><div class="val">${pnlHtml(t.deviation)}</div></div>
       <div class="stat"><div class="label">已实现 ETF / 指数</div><div class="val">${pnlHtml(t.realized_etf)} / ${pnlHtml(t.realized_index)}</div></div>
-    </div></div>
+    </div>${unlinkedNote(t)}</div>
     <div class="panel"><h2 id="form-title" style="margin-top:0">新增交易</h2>
     <form id="trade-form" class="row">
       <label class="f">场内 ETF 代码<input type="text" name="etf_code" list="etf-list" maxlength="6" inputmode="numeric" pattern="\\d{6}" placeholder="如 513100" autocomplete="off" required style="width:110px"></label>
-      <datalist id="etf-list">${etfs.map(e => `<option value="${esc(e.code)}">${esc(e.name)} → ${esc(idxNameOf[e.index_id] || "")}</option>`).join("")}</datalist>
-      <label class="f">关联指数<select name="index_id" required style="width:150px"><option value="">请选择…</option>${indices.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></label>
+      <datalist id="etf-list">${etfs.map(e => `<option value="${esc(e.code)}">${esc(e.name)} → ${esc(idxNameOf[e.index_id] || "不关联指数")}</option>`).join("")}</datalist>
+      <label class="f">关联指数<select name="index_id" required style="width:150px"><option value="">请选择…</option><option value="none">不关联指数(黄金、债券等)</option>${indices.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></label>
       <label class="f">ETF 名称(新代码可选)<input type="text" name="etf_name" style="width:130px"></label>
       <label class="f">日期<input type="date" name="date" value="${today}" required></label>
       <label class="f">方向<select name="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label>
       <label class="f">ETF 成交价(元/份)<input type="number" name="price" step="0.0001" min="0" required style="width:130px"></label>
-      <label class="f">买入时指数点位<input type="number" name="index_point" step="0.01" min="0" placeholder="自动取参考值" style="width:140px"></label>
+      <label class="f" id="lbl-point">买入时指数点位<input type="number" name="index_point" step="0.01" min="0" placeholder="自动取参考值" style="width:140px"></label>
       <label class="f">数量(份)<input type="number" name="qty" step="1" min="0" placeholder="或填金额"></label>
       <label class="f">金额(数量留空时按 100 份取整)<input type="number" name="amount" step="0.01" min="0" style="width:170px"></label>
       <label class="f">手续费<input type="number" name="fee" step="0.01" min="0" value="0"></label>
       <label class="f">备注<input type="text" name="note" class="wide"></label>
       <button class="btn primary" type="submit">保存</button><button class="btn" type="button" id="btn-cancel-edit" style="display:none">取消编辑</button>
     </form>
-    <div id="etf-hint" class="muted small" style="margin-top:8px">输入 ETF 代码:已登记的会自动带出关联指数;新代码请从下拉菜单选择它跟踪的指数,保存时自动拉取行情。保存后同时计算 ETF 盈亏和指数盈亏。</div>
+    <div id="etf-hint" class="muted small" style="margin-top:8px">输入 ETF 代码:已登记的会自动带出关联指数;新代码请从下拉菜单选择它跟踪的指数(黄金、债券等没有对应指数的选「不关联指数」),保存时自动拉取行情。保存后同时计算 ETF 盈亏和指数盈亏。</div>
     <div id="point-hint" class="muted small" style="margin-top:4px"></div></div>
     <div class="toolbar"><a class="btn" href="/api/trades/export.csv">导出 CSV</a>
       <label class="btn">导入 CSV<input type="file" id="csv-file" accept=".csv,text/csv" style="display:none"></label>
-      <span class="muted small">CSV 表头:date, etf_code, side, price(ETF 成交价), qty(或 amount), fee, note, index_id(新 ETF 必填,即关联指数 id), index_point(成交时指数点位,可空), etf_name(可选);导入是整体事务,有错误整批不入库</span></div>`;
+      <span class="muted small">CSV 表头:date, etf_code, side, price(ETF 成交价), qty(或 amount), fee, note, index_id(新 ETF 必填,即关联指数 id;没有对应指数填 none), index_point(成交时指数点位,可空), etf_name(可选);导入是整体事务,有错误整批不入库</span></div>`;
   html += tradeTable(td.trades);
   html += logPanel(tlog, bk);
   if (!indices.length) html = `<div class="empty">还没有监控的指数,请先到「设置」添加指数。</div>`;
@@ -514,6 +563,10 @@ async function viewTrades() {
   // 按「关联指数 + 日期」预填参考点位,你可以改成买入时的实际点位
   async function refreshIndexRef() {
     const iid = form.index_id.value, date = form.date.value, seq = ++refSeq;
+    // 不关联指数(黄金、债券等):没有指数点位,隐藏该输入框,只计算 ETF 盈亏
+    const noIdx = iid === "none";
+    document.getElementById("lbl-point").style.display = noIdx ? "none" : "";
+    if (noIdx) { pointDirty = false; form.index_point.value = ""; pointHint.textContent = "该 ETF 不关联指数,只计算 ETF 盈亏(没有指数口径盈亏和偏差)。"; return; }
     if (!iid || !date) { if (!pointDirty) form.index_point.value = ""; pointHint.textContent = ""; return; }
     const q = new URLSearchParams({ index_id: iid, date });
     const code = form.etf_code.value.trim();
@@ -556,9 +609,9 @@ async function viewTrades() {
       const nm = form.etf_name.value.trim();
       hint.innerHTML = (r.name ? `新 ETF:<b>${esc(r.name)}</b>(${code})。` : `新 ETF ${code}:没查到名称,可在「ETF 名称」手动填写(不填则用代码)。`) +
         (nm && r.name && nm !== r.name ? `将使用你填的名称「${esc(nm)}」。` : "") +
-        "请在「关联指数」里选择它跟踪的指数,保存时会自动拉取该 ETF 的行情。";
+        "请在「关联指数」里选择它跟踪的指数(黄金、债券等没有对应指数的选「不关联指数」),保存时会自动拉取该 ETF 的行情。";
     } catch (_) {
-      if (seq === nameSeq) hint.textContent = `新 ETF ${code}:名称查询失败,可手动填写名称。请选择关联指数,保存时会自动拉取行情。`;
+      if (seq === nameSeq) hint.textContent = `新 ETF ${code}:名称查询失败,可手动填写名称。请选择关联指数(没有对应指数选「不关联指数」),保存时会自动拉取行情。`;
     }
   }
 
@@ -568,9 +621,11 @@ async function viewTrades() {
     const known = etfByCode[code];
     if (known) {
       nameSeq++; nameDirty = false;  // 作废进行中的名称查询
-      form.index_id.value = known.index_id; form.etf_name.value = known.name;
+      form.index_id.value = known.index_id || "none"; form.etf_name.value = known.name;
       form.index_id.disabled = form.etf_name.disabled = true; locked = true;
-      hint.innerHTML = `已登记:<b>${esc(known.name)}</b> → 关联指数「${esc(idxNameOf[known.index_id] || known.index_id)}」。保存后同时计算 ETF 与该指数两套盈亏。`;
+      hint.innerHTML = known.index_id
+        ? `已登记:<b>${esc(known.name)}</b> → 关联指数「${esc(idxNameOf[known.index_id] || known.index_id)}」。保存后同时计算 ETF 与该指数两套盈亏。`
+        : `已登记:<b>${esc(known.name)}</b> → 不关联指数。只计算 ETF 盈亏。`;
       refreshIndexRef();
       return;
     }
@@ -662,16 +717,17 @@ async function viewSettings() {
     <form id="etf-form" class="row" style="margin-top:10px">
       <label class="f">ETF 名称<input type="text" name="name" required></label>
       <label class="f">ETF 代码(6 位)<input type="text" name="code" required maxlength="6" pattern="\\d{6}"></label>
-      <label class="f">关联指数<select name="index_id">${s.indices.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></label>
+      <label class="f">关联指数<select name="index_id"><option value="none">不关联指数(黄金、债券等)</option>${s.indices.map(i => `<option value="${esc(i.id)}">${esc(i.name)}</option>`).join("")}</select></label>
       <button class="btn primary" type="submit">添加 ETF</button></form>
     <div class="muted small" style="margin-top:6px">数据源:zh_sina 为 A 股指数(新浪),代码如 sh000300、sz399006;us_sina 为美股指数(新浪),代码如 .NDX、.INX。</div></div>
 
   <div class="panel"><h2 style="margin-top:0">ETF 与关联指数</h2>
-    <div class="muted small" style="margin-bottom:8px">在「买入记录」页输入新 ETF 代码时会自动登记在这里。修改关联指数后,该 ETF 的全部历史交易会按新指数重新计算指数口径盈亏。</div>
-    <div class="scroll"><table><thead><tr><th class="left">ETF 名称</th><th class="left">代码</th><th class="left">关联指数</th><th>操作</th></tr></thead><tbody>
+    <div class="muted small" style="margin-bottom:8px">在「买入记录」页输入新 ETF 代码时会自动登记在这里。修改关联指数后,该 ETF 的全部历史交易会按新指数重新计算指数口径盈亏;选「不关联指数」则只算 ETF 盈亏。「显示」控制是否出现在仪表盘和详情页。</div>
+    <div class="scroll"><table><thead><tr><th class="left">ETF 名称</th><th class="left">代码</th><th class="left">关联指数</th><th>显示</th><th>操作</th></tr></thead><tbody>
     ${s.etfs.map(e => `<tr><td class="left"><input type="text" value="${esc(e.name)}" data-etfname="${esc(e.code)}" style="width:150px"></td><td class="left">${esc(e.code)}</td>
-      <td class="left"><select data-etfidx="${esc(e.code)}">${s.indices.map(i => `<option value="${esc(i.id)}" ${i.id === e.index_id ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></td>
-      <td><button class="btn sm" data-etfsave="${esc(e.code)}">保存</button> <button class="btn sm danger" data-etfdel="${esc(e.code)}">删除</button></td></tr>`).join("") || `<tr><td colspan="4" class="muted">暂无 ETF</td></tr>`}
+      <td class="left"><select data-etfidx="${esc(e.code)}"><option value="none" ${e.index_id ? "" : "selected"}>不关联指数</option>${s.indices.map(i => `<option value="${esc(i.id)}" ${i.id === e.index_id ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></td>
+      <td><input type="checkbox" data-etfshowset="${esc(e.code)}" ${e.show ? "checked" : ""}></td>
+      <td><button class="btn sm" data-etfsave="${esc(e.code)}">保存</button> <button class="btn sm danger" data-etfdel="${esc(e.code)}">删除</button></td></tr>`).join("") || `<tr><td colspan="5" class="muted">暂无 ETF</td></tr>`}
     </tbody></table></div></div>
 
   <div class="panel"><h2 style="margin-top:0">加仓档位通知</h2>
@@ -714,7 +770,8 @@ async function viewSettings() {
     const code = b.dataset.etfsave;
     const name = $app.querySelector(`[data-etfname="${code}"]`).value;
     const index_id = $app.querySelector(`[data-etfidx="${code}"]`).value;
-    try { await api("/api/etfs/" + code, { method: "PUT", json: { name, index_id } }); toast("已保存", "ok"); viewSettings(); }
+    const show = $app.querySelector(`[data-etfshowset="${code}"]`).checked;
+    try { await api("/api/etfs/" + code, { method: "PUT", json: { name, index_id, show } }); toast("已保存", "ok"); viewSettings(); }
     catch (e) { toast(e.message, "err"); }
   }));
   $app.querySelectorAll("[data-etfdel]").forEach(b => b.addEventListener("click", async () => {
@@ -767,6 +824,7 @@ async function route() {
   let name = "dashboard";
   try {
     if (h.startsWith("#/index/")) await viewIndex(decodeURIComponent(h.slice(8)));
+    else if (h.startsWith("#/etf/")) await viewEtf(decodeURIComponent(h.slice(6)));
     else if (h === "#/trades") { name = "trades"; await viewTrades(); }
     else if (h === "#/settings") { name = "settings"; await viewSettings(); }
     else await viewDashboard();

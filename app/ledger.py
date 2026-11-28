@@ -231,12 +231,16 @@ def summarize(
         held = [r for r in buy_rows if r["rem_qty"] > EPS]
         qty = sum(r["rem_qty"] for r in held)
         cost = sum(r["cost"] for r in held)
-        amount = sum(r["price"] * r["rem_qty"] for r in held)
         mv = _sum([r["market_value"] for r in held])
         fp = _sum([r["float_pnl"] for r in held])
-        ip = _sum([r["index_pnl"] for r in held])
         realized_etf = _sum([r["realized_etf"] for r in buy_rows])
-        realized_idx = _sum([r["realized_index"] for r in buy_rows])
+        # 指数口径只统计关联了指数的 ETF(黄金等没有指数的 ETF 没有指数口径,不能把整体算成"缺失")
+        linked = [r for r in buy_rows if r.get("index_id")]
+        held_l = [r for r in linked if r["rem_qty"] > EPS]
+        amount_l = sum(r["price"] * r["rem_qty"] for r in held_l)
+        fp_l = _sum([r["float_pnl"] for r in held_l])
+        ip = _sum([r["index_pnl"] for r in held_l]) if linked else None
+        realized_idx = _sum([r["realized_index"] for r in linked]) if linked else None
         return {
             "qty": qty,
             "cost": cost,
@@ -245,14 +249,15 @@ def summarize(
             "float_pnl": fp,
             "float_pnl_pct": fp / cost * 100 if fp is not None and cost else None,
             "index_pnl": ip,
-            "index_pnl_pct": ip / amount * 100 if ip is not None and amount else None,
-            "deviation": (fp - ip) if fp is not None and ip is not None else None,
+            "index_pnl_pct": ip / amount_l * 100 if ip is not None and amount_l else None,
+            "deviation": (fp_l - ip) if fp_l is not None and ip is not None else None,
             "realized_etf": realized_etf,
             "realized_index": realized_idx,
             "total_pnl": _add(fp, realized_etf),
             "total_index_pnl": _add(ip, realized_idx),
             "buy_count": len(buy_rows),
             "sell_count": len(sell_rows),
+            "unlinked_etfs": len({r["etf_code"] for r in buy_rows if not r.get("index_id")}),  # 没有关联指数的 ETF 数
         }
 
     by_etf: dict[str, dict] = {}

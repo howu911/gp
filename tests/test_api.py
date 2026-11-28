@@ -565,3 +565,107 @@ def test_old_db_without_show_column_is_migrated(tmp_path, monkeypatch):
     db.init_db()
     with db.session() as c:
         assert c.execute("SELECT show FROM etfs WHERE code='510300'").fetchone()["show"] == 1   # 旧数据默认显示
+
+
+# ---------- 不关联指数的 ETF(黄金、债券等) ----------
+
+def test_trade_for_etf_without_index(client):
+    client.post("/api/refresh")
+    r = client.post("/api/trades", json=trade(etf_code="159934", index_id="none", price=1.0, qty=1000, fee=0))
+    assert r.status_code == 200, r.text
+    etf = next(e for e in client.get("/api/etfs").json() if e["code"] == "159934")
+    assert etf["index_id"] is None and etf["index_name"] is None and etf["show"] == 1   # 登记成功,没有关联指数
+
+    t = client.get("/api/trades").json()["trades"][0]
+    assert t["float_pnl"] == pytest.approx(1000.0)                  # ETF 口径照常:现价 2.0
+    assert t["index_pnl"] is None and t["deviation"] is None and t["index_buy_close"] is None and t["index_id"] is None
+    # 之后可以不再选关联;选同一个"不关联"也行;改选别的指数要报错(不能悄悄改口径)
+    assert client.post("/api/trades", json=trade(etf_code="159934", price=1.0, fee=0)).status_code == 200
+    assert client.post("/api/trades", json=trade(etf_code="159934", index_id="none", price=1.0)).status_code == 200
+    bad = client.post("/api/trades", json=trade(etf_code="159934", index_id="csi300"))
+    assert bad.status_code == 400 and "不关联指数" in bad.json()["detail"]
+    # 没有指数就没有点位:填了要拒绝
+    assert client.post("/api/trades", json=trade(etf_code="159934", index_point=100)).status_code == 400
+    # 新代码不选关联会提示可以选"不关联"
+    msg = client.post("/api/trades", json=trade(etf_code="518880")).json()["detail"]
+    assert "不关联指数" in msg and client.get("/api/etf-info", params={"code": "159934"}).json()["no_index"] is True
+
+
+def test_totals_index_metrics_only_cover_linked_etfs(client):
+    client.post("/api/refresh")
+    client.post("/api/trades", json=trade())                                             # 513100 关联纳指,带指数口径
+    only_linked = client.get("/api/trades").json()["summary"]["total"]
+    assert only_linked["index_pnl"] is not None and only_linked["unlinked_etfs"] == 0
+
+    client.post("/api/trades", json=trade(etf_code="159934", index_id="none", price=1.0, qty=1000, fee=0))
+    s = client.get("/api/trades").json()["summary"]
+    tot = s["total"]
+    assert tot["unlinked_etfs"] == 1
+    assert tot["float_pnl"] == pytest.approx(only_linked["float_pnl"] + 1000)           # ETF 口径含黄金
+    assert tot["index_pnl"] == pytest.approx(only_linked["index_pnl"])                  # 指数口径只算有指数的
+    assert tot["deviation"] == pytest.approx(only_linked["deviation"])                  # 偏差同理,不被黄金污染
+    g = s["by_etf"]["159934"]
+    assert g["float_pnl"] == pytest.approx(1000) and g["index_pnl"] is None and g["deviation"] is None
+    assert g["realized_index"] is None and g["index_id"] is None
+
+
+def test_dashboard_lists_unlinked_etfs_and_detail(client):
+    client.post("/api/refresh")
+    client.post("/api/trades", json=trade(etf_code="159934", index_id="none", price=1.0, qty=1000, fee=0))
+    d = client.get("/api/dashboard").json()
+    assert [e["code"] for e in d["unlinked_etfs"]] == ["159934"] and d["hidden_unlinked"] == 0
+    assert d["unlinked_etfs"][0]["position"]["float_pnl"] == pytest.approx(1000)
+    assert all("159934" not in [e["code"] for e in c["etfs"]] for c in d["cards"])       # 不会混进指数卡片
+
+    det = client.get("/api/etfs/159934/detail").json()
+    assert det["etf"]["code"] == "159934" and det["index"] is None and len(det["trades"]) == 1
+    assert client.get("/api/etfs/000000/detail").status_code == 404
+
+    client.put("/api/etfs/159934", json={"show": False})
+    d = client.get("/api/dashboard").json()
+    assert d["unlinked_etfs"] == [] and d["hidden_unlinked"] == 1
+
+
+def test_relink_etf_between_index_and_none(client):
+    client.post("/api/refresh")
+    client.post("/api/trades", json=trade())                                              # 513100 -> 纳指
+    assert client.put("/api/etfs/513100", json={"index_id": "none"}).status_code == 200
+    t = client.get("/api/trades").json()["trades"][0]
+    assert t["index_pnl"] is None and t["index_id"] is None                                # 改成不关联后,指数口径消失
+    assert client.put("/api/etfs/513100", json={"name": "改名"}).status_code == 200        # 只改名不动关联
+    assert next(e for e in client.get("/api/etfs").json() if e["code"] == "513100")["index_id"] is None
+    assert client.put("/api/etfs/513100", json={"index_id": "ndx100"}).status_code == 200
+    assert client.get("/api/trades").json()["trades"][0]["index_pnl"] is not None          # 改回来,历史盈亏按指数重算
+    assert client.put("/api/etfs/513100", json={"index_id": "nope"}).status_code == 400
+
+
+def test_csv_roundtrip_keeps_no_index_link(client):
+    client.post("/api/refresh")
+    client.post("/api/trades", json=trade(etf_code="159934", index_id="none", price=1.0, qty=1000, fee=0))
+    csv_text = client.get("/api/trades/export.csv").text
+    assert "159934" in csv_text and ",none," in csv_text.replace("\r", "")
+    new = "date,etf_code,side,price,qty,fee,note,index_id\n2024-01-03,518880,buy,1.0,100,0,,none\n"
+    r = client.post("/api/trades/import", content=new.encode(), headers={"Content-Type": "text/csv"})
+    assert r.status_code == 200, r.text
+    assert next(e for e in client.get("/api/etfs").json() if e["code"] == "518880")["index_id"] is None
+
+
+def test_old_db_etfs_not_null_index_is_rebuilt(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "old4.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE indices (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, symbol TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE etfs (code TEXT PRIMARY KEY, name TEXT NOT NULL, index_id TEXT NOT NULL REFERENCES indices(id) ON DELETE CASCADE, show INTEGER NOT NULL DEFAULT 1);
+        INSERT INTO indices VALUES('csi300','沪深300','zh_sina','sh000300',0);
+        INSERT INTO etfs VALUES('510300','沪深300ETF','csi300',0);
+    """)
+    con.commit(); con.close()
+    monkeypatch.setenv("GP_DB", str(path))
+    db.init_db()
+    db.init_db()                                                    # 重复启动不应出错
+    with db.session() as c:
+        row = c.execute("SELECT * FROM etfs WHERE code='510300'").fetchone()
+        assert (row["name"], row["index_id"], row["show"]) == ("沪深300ETF", "csi300", 0)   # 数据与隐藏状态原样保留
+        c.execute("INSERT INTO etfs(code, name, index_id) VALUES('159934','黄金ETF',NULL)")   # 现在允许为空
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='etfs_old'").fetchone()

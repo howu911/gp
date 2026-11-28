@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS indices (
 CREATE TABLE IF NOT EXISTS etfs (
     code      TEXT PRIMARY KEY,
     name      TEXT NOT NULL,
-    index_id  TEXT NOT NULL REFERENCES indices(id) ON DELETE CASCADE,
+    index_id  TEXT REFERENCES indices(id) ON DELETE CASCADE,   -- 可空:黄金、债券等没有对应指数的 ETF 只算 ETF 盈亏
     show      INTEGER NOT NULL DEFAULT 1      -- 1=在仪表盘卡片/详情页显示;0=隐藏(不影响交易与盈亏统计)
 );
 CREATE TABLE IF NOT EXISTS prices (
@@ -152,6 +152,18 @@ def init_db() -> None:
         etf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(etfs)")}
         if etf_cols and "show" not in etf_cols:
             conn.execute("ALTER TABLE etfs ADD COLUMN show INTEGER NOT NULL DEFAULT 1")
+        # index_id 原来是 NOT NULL,SQLite 不能直接改约束:在一个事务里重建表并拷贝数据(失败整体回滚)
+        notnull = {r["name"]: r["notnull"] for r in conn.execute("PRAGMA table_info(etfs)")}
+        if notnull.get("index_id"):
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            conn.execute("ALTER TABLE etfs RENAME TO etfs_old")
+            conn.execute("""CREATE TABLE etfs (
+                code TEXT PRIMARY KEY, name TEXT NOT NULL,
+                index_id TEXT REFERENCES indices(id) ON DELETE CASCADE,
+                show INTEGER NOT NULL DEFAULT 1)""")
+            conn.execute("INSERT INTO etfs(code, name, index_id, show) SELECT code, name, index_id, show FROM etfs_old")
+            conn.execute("DROP TABLE etfs_old")
         conn.executescript(SCHEMA)
         if get_setting(conn, "seeded") is None:
             for i, idx in enumerate(cfg.get("indices", [])):

@@ -67,7 +67,24 @@ def dashboard(conn: sqlite3.Connection) -> dict:
                       "position": summary["by_index"].get(idx["id"])})
     # 回撤从深到浅;没有数据的排在最后
     cards.sort(key=lambda c: c["analysis"]["drawdown"] if c["analysis"] else 1e9)
-    return {"tiers": ctx["tiers"], "cards": cards, "total": summary["total"]}
+    # 没有关联指数的 ETF(如黄金):单独列出,只有 ETF 口径
+    unlinked = [{**e, "latest_price": ctx["etf_latest"].get(e["code"]), "position": summary["by_etf"].get(e["code"])}
+                for e in ctx["etfs"] if not e["index_id"] and e.get("show", 1)]
+    hidden_unlinked = sum(1 for e in ctx["etfs"] if not e["index_id"] and not e.get("show", 1))
+    return {"tiers": ctx["tiers"], "cards": cards, "total": summary["total"],
+            "unlinked_etfs": unlinked, "hidden_unlinked": hidden_unlinked}
+
+
+def etf_detail(conn: sqlite3.Connection, code: str) -> dict | None:
+    """没有关联指数的 ETF 的详情:行情、持仓盈亏(只有 ETF 口径)和交易记录。"""
+    ctx = load_context(conn)
+    etf = next((e for e in ctx["etfs"] if e["code"] == code), None)
+    if etf is None:
+        return None
+    rows, summary = compute_pnl(conn, ctx)
+    idx = next((i for i in ctx["indices"] if i["id"] == etf["index_id"]), None)
+    return {"etf": {**etf, "latest_price": ctx["etf_latest"].get(code), "position": summary["by_etf"].get(code)},
+            "index": idx, "trades": [r for r in rows if r["etf_code"] == code]}
 
 
 def quotes(conn: sqlite3.Connection) -> dict:
@@ -179,32 +196,44 @@ def index_detail(conn: sqlite3.Connection, index_id: str) -> dict | None:
 
 # ---------- 交易校验与 CSV ----------
 
+NO_INDEX = "none"   # 表单/CSV/接口里表示"不关联指数"(黄金、债券等没有对应指数的 ETF)
+
+
+def link_label(conn: sqlite3.Connection, index_id: str | None) -> str:
+    if not index_id:
+        return "不关联指数"
+    cur = conn.execute("SELECT name FROM indices WHERE id = ?", (index_id,)).fetchone()
+    return f"「{cur['name']}」" if cur else index_id
+
+
 def resolve_etf(conn: sqlite3.Connection, data: dict) -> str:
     """确定交易所属的 ETF,必要时自动登记。
 
-    - ETF 已登记:沿用它已有的指数关联;如果同时传了不同的 index_id 则报错(避免悄悄改掉历史盈亏口径)。
-    - ETF 未登记:必须带 index_id(下拉选的关联指数),自动登记并拉取行情;
+    - ETF 已登记:沿用它已有的关联(某个指数,或"不关联指数");如果同时传了不同的关联则报错(避免悄悄改掉历史盈亏口径)。
+    - ETF 未登记:必须明确选择关联指数;没有对应指数的(如黄金)选 "none"(不关联)。自动登记并拉取行情;
       拉不到行情(代码写错或网络问题)就撤销登记并报错。etf_name 可选,缺省用代码。
     """
     code = str(data.get("etf_code", "")).strip()
     if not re.fullmatch(r"\d{6}", code):
         raise ValueError("ETF 代码应为 6 位数字,如 513100")
-    index_id = str(data.get("index_id", "") or "").strip()
+    given = str(data.get("index_id", "") or "").strip()
     row = conn.execute("SELECT * FROM etfs WHERE code = ?", (code,)).fetchone()
     if row:
-        if index_id and index_id != row["index_id"]:
-            cur = conn.execute("SELECT name FROM indices WHERE id = ?", (row["index_id"],)).fetchone()
-            raise ValueError(
-                f"ETF {code} 已关联「{cur['name'] if cur else row['index_id']}」,"
-                "如需改关联请在设置页修改,否则请选择同一个指数")
+        cur = row["index_id"] or NO_INDEX
+        if given and given != cur:
+            now = f"已关联{link_label(conn, row['index_id'])}" if row["index_id"] else "已登记为「不关联指数」"
+            raise ValueError(f"ETF {code} {now},如需改关联请在设置页修改,否则请选择同一个关联")
         return code
-    if not index_id:
-        raise ValueError(f"ETF {code} 是新代码,请选择它关联的指数")
-    if not conn.execute("SELECT 1 FROM indices WHERE id = ?", (index_id,)).fetchone():
-        raise ValueError("选择的关联指数不存在")
+    if not given:
+        raise ValueError(f"ETF {code} 是新代码,请选择它关联的指数;没有对应指数的(如黄金)请选「不关联指数」")
+    link = None
+    if given != NO_INDEX:
+        if not conn.execute("SELECT 1 FROM indices WHERE id = ?", (given,)).fetchone():
+            raise ValueError("选择的关联指数不存在")
+        link = given
     # 名称:你填的 > 按代码查到的基金简称 > 代码本身
     name = str(data.get("etf_name", "") or "").strip() or market.lookup_fund_name(code) or code
-    conn.execute("INSERT INTO etfs(code, name, index_id) VALUES(?,?,?)", (code, name, index_id))
+    conn.execute("INSERT INTO etfs(code, name, index_id) VALUES(?,?,?)", (code, name, link))
     result = market.refresh_etf(conn, code)  # 内部会 commit
     if not result["ok"]:
         conn.execute("DELETE FROM prices WHERE kind='etf' AND code=?", (code,))
@@ -247,6 +276,9 @@ def normalize_trade(conn: sqlite3.Connection, data: dict) -> dict:
         if index_point <= 0:
             raise ValueError("指数点位必须大于 0")
     etf_code = resolve_etf(conn, data)
+    if index_point is not None and not conn.execute(
+            "SELECT index_id FROM etfs WHERE code = ?", (etf_code,)).fetchone()["index_id"]:
+        raise ValueError(f"ETF {etf_code} 没有关联指数,不能填写指数点位(请留空)")
     return {"etf_code": etf_code, "date": date, "side": side, "price": price,
             "qty": qty, "fee": fee, "note": str(data.get("note", "") or ""),
             "index_point": index_point}
@@ -314,7 +346,7 @@ def export_csv(conn: sqlite3.Connection) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(TRADE_COLUMNS)
-    link = {r["code"]: r["index_id"] for r in conn.execute("SELECT code, index_id FROM etfs")}
+    link = {r["code"]: (r["index_id"] or NO_INDEX) for r in conn.execute("SELECT code, index_id FROM etfs")}
     for t in all_trades(conn):
         t["index_id"] = link.get(t["etf_code"], "")
         w.writerow([("" if t[c] is None else t[c]) for c in TRADE_COLUMNS])
@@ -326,5 +358,5 @@ def parse_csv(text: str) -> list[dict]:
     reader = csv.DictReader(io.StringIO(text))
     if not reader.fieldnames or not {"date", "etf_code", "price"} <= set(reader.fieldnames):
         raise ValueError("CSV 表头需包含 date, etf_code, price,可选 side, qty, amount, fee, note, index_id, etf_name"
-                         "(ETF 未登记时需要 index_id)")
+                         "(ETF 未登记时需要 index_id,没有对应指数的填 none)")
     return [dict(r) for r in reader if any((v or "").strip() for v in r.values())]

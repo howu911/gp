@@ -99,6 +99,16 @@ def api_dashboard():
         return service.dashboard(conn)
 
 
+@app.get("/api/etfs/{code}/detail")
+def api_etf_detail(code: str):
+    """没有关联指数的 ETF 的详情页数据。"""
+    with db.session() as conn:
+        d = service.etf_detail(conn, code)
+    if d is None:
+        raise bad("ETF 不存在", 404)
+    return d
+
+
 @app.get("/api/quotes")
 def api_quotes():
     """当日涨跌 + 实时参考回撤。行情源失败时 ok=false,不影响仪表盘其余内容。"""
@@ -193,7 +203,7 @@ def api_delete_index(index_id: str):
 def api_etfs():
     with db.session() as conn:
         return [dict(r) for r in conn.execute(
-            "SELECT e.*, i.name AS index_name FROM etfs e JOIN indices i ON i.id = e.index_id ORDER BY e.code")]
+            "SELECT e.*, i.name AS index_name FROM etfs e LEFT JOIN indices i ON i.id = e.index_id ORDER BY e.code")]
 
 
 def _flag(v, default: int) -> int:
@@ -213,8 +223,10 @@ def api_add_etf(body: dict = Body(...)):
     if not name:
         raise bad("名称不能为空")
     with db.session() as conn:
-        if not conn.execute("SELECT 1 FROM indices WHERE id = ?", (index_id,)).fetchone():
-            raise bad("关联的指数不存在")
+        if index_id == service.NO_INDEX:      # 没有对应指数的 ETF(黄金、债券等)
+            index_id = None
+        elif not conn.execute("SELECT 1 FROM indices WHERE id = ?", (index_id,)).fetchone():
+            raise bad("关联的指数不存在;没有对应指数的 ETF 请选「不关联指数」")
         if conn.execute("SELECT 1 FROM etfs WHERE code = ?", (code,)).fetchone():
             raise bad("该 ETF 已存在")
         conn.execute("INSERT INTO etfs(code, name, index_id, show) VALUES(?,?,?,?)",
@@ -232,9 +244,15 @@ def api_update_etf(code: str, body: dict = Body(...)):
         if not cur:
             raise bad("ETF 不存在", 404)
         name = str(body.get("name", cur["name"]) or "").strip() or cur["name"]
-        index_id = str(body.get("index_id", cur["index_id"]) or "").strip()
-        if not conn.execute("SELECT 1 FROM indices WHERE id = ?", (index_id,)).fetchone():
-            raise bad("关联的指数不存在")
+        index_id = cur["index_id"]
+        if "index_id" in body:                 # "none" = 不关联指数
+            want = str(body.get("index_id") or "").strip()
+            if want == service.NO_INDEX:
+                index_id = None
+            elif conn.execute("SELECT 1 FROM indices WHERE id = ?", (want,)).fetchone():
+                index_id = want
+            else:
+                raise bad("关联的指数不存在")
         show = _flag(body.get("show"), cur["show"])
         conn.execute("UPDATE etfs SET name=?, index_id=?, show=? WHERE code=?", (name, index_id, show, code))
     return {"ok": True}
@@ -263,7 +281,7 @@ def api_etf_info(code: str):
         row = conn.execute("SELECT * FROM etfs WHERE code = ?", (code,)).fetchone()
     if row:
         return {"code": code, "registered": True, "name": row["name"], "index_id": row["index_id"],
-                "name_source": "registered"}
+                "no_index": row["index_id"] is None, "name_source": "registered"}
     name = market.lookup_fund_name(code)
     return {"code": code, "registered": False, "name": name, "index_id": None,
             "name_source": "lookup" if name else None}
