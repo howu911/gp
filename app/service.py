@@ -9,7 +9,7 @@ import re
 import sqlite3
 from datetime import datetime
 
-from . import db, intraday, ledger, market, valuation
+from . import db, intraday, ledger, market, performance, valuation
 from .drawdown import Series, analyze, match_tier, next_tier
 from .market import load_series
 
@@ -45,7 +45,14 @@ def compute_pnl(conn: sqlite3.Connection, ctx: dict | None = None) -> tuple[list
     rows = ledger.compute_trades(all_trades(conn), ctx["etf_latest"], ctx["etf_index"], ctx["series"],
                                  ctx["etf_series"])
     summary = ledger.summarize(rows, ctx["etf_latest"], ctx["etf_index"], ctx["series"])
+    performance.attach_xirr(summary, rows, ctx["etf_series"], ctx["etf_index"])   # 年化收益(XIRR)
     return rows, summary
+
+
+def portfolio_curve(conn: sqlite3.Connection) -> dict:
+    """资产曲线:逐日持仓市值、累计净投入、累计盈亏。"""
+    ctx = load_context(conn)
+    return performance.curve(all_trades(conn), ctx["etf_series"])
 
 
 def dashboard(conn: sqlite3.Connection) -> dict:

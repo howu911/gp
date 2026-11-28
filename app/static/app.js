@@ -68,6 +68,38 @@ document.getElementById("btn-refresh").addEventListener("click", async e => {
 
 // ---------- 仪表盘 ----------
 const unlinkedNote = t => t.unlinked_etfs ? `<div class="muted small" style="margin-top:8px">指数口径盈亏与偏差只统计关联了指数的 ETF;另有 ${t.unlinked_etfs} 只没有关联指数的 ETF(如黄金),只计入 ETF 盈亏。</div>` : "";
+// 年化收益 XIRR:按真实现金流(买入流出、卖出流入、持仓按最新价折现)算出的资金加权年化
+function xirrNote(p) {
+  if (!isNum(p.xirr)) return `<div class="small muted">需要至少一笔买入且持有满 1 天</div>`;
+  return `<div class="small muted">${p.xirr_days < 30 ? `仅持有 ${p.xirr_days} 天,年化仅供参考` : `按 ${p.xirr_days} 天的现金流`}</div>`;
+}
+const xirrStat = p => `<div class="stat" title="XIRR:考虑每笔买入/卖出的日期和金额,折算成一年的收益率(ETF 口径,含手续费)"><div class="label">年化收益 XIRR</div><div class="val ${cls(p.xirr)}">${pct(p.xirr)}</div>${xirrNote(p)}</div>`;
+
+async function drawCurve() {
+  const box = document.getElementById("pcurve");
+  if (!box) return;
+  const d = await api("/api/portfolio/curve");
+  if (!d.dates.length) { box.closest(".panel").style.display = "none"; return; }
+  if (chart) { chart.dispose(); chart = null; }
+  chart = echarts.init(box);
+  const mobile = window.matchMedia("(max-width: 720px)").matches;
+  chart.setOption({
+    animation: false, legend: { top: 0, data: ["持仓市值", "累计净投入", "累计盈亏"] },
+    grid: { left: mobile ? 52 : 70, right: mobile ? 52 : 70, top: 36, bottom: mobile ? 56 : 64 },
+    tooltip: { trigger: "axis", valueFormatter: v => num(v) },
+    xAxis: { type: "category", data: d.dates, boundaryGap: false },
+    yAxis: [{ type: "value", scale: true, axisLabel: { formatter: v => num(v, 0) } },
+            { type: "value", scale: true, splitLine: { show: false }, axisLabel: { formatter: v => num(v, 0) } }],
+    dataZoom: [{ type: "inside" }, { type: "slider", height: 18, bottom: mobile ? 10 : 14 }],
+    series: [
+      { name: "持仓市值", type: "line", showSymbol: false, data: d.value, lineStyle: { width: 2 } },
+      { name: "累计净投入", type: "line", step: "end", showSymbol: false, data: d.invested, lineStyle: { type: "dashed", width: 1.5 } },
+      { name: "累计盈亏", type: "line", yAxisIndex: 1, showSymbol: false, data: d.pnl, lineStyle: { width: 1.5 }, color: "#c0392b",
+        areaStyle: { opacity: 0.08, color: "#c0392b" } },
+    ],
+  });
+}
+
 async function viewDashboard() {
   $app.innerHTML = `<div class="empty">加载中…</div>`;
   const d = await api("/api/dashboard");
@@ -82,6 +114,7 @@ async function viewDashboard() {
       <div class="stat"><div class="label">指数口径浮动盈亏</div><div class="val">${pnlHtml(t.index_pnl, t.index_pnl_pct)}</div></div>
       <div class="stat"><div class="label">偏差(ETF-指数)</div><div class="val">${pnlHtml(t.deviation)}</div></div>
       <div class="stat"><div class="label">已实现(ETF)</div><div class="val">${pnlHtml(t.realized_etf)}</div></div>
+      ${xirrStat(t)}
     </div>${unlinkedNote(t)}</div>`;
   }
   const tierText = d.tiers.map(x => `${x.drawdown}%→加${x.add_pct}%`).join(" / ") || "未设置";
@@ -261,6 +294,7 @@ async function viewEtf(code) {
       <div class="stat"><div class="label">较上次买入</div><div class="val">${pct(p.vs_last_buy_pct)}</div></div>
       <div class="stat"><div class="label">较平均成本</div><div class="val">${pct(p.vs_avg_cost_pct)}</div></div>
       <div class="stat"><div class="label">已实现(ETF)</div><div class="val">${pnlHtml(p.realized_etf)}</div></div>
+      ${xirrStat(p)}
     </div></div>` : `<div class="panel muted">还没有这只 ETF 的买入记录。</div>`;
   html += `<h2>当日分时</h2><div class="panel"><div id="it-info" class="muted small" style="margin-bottom:6px">加载中…</div><div id="ichart" class="chart ichart"></div></div>
     <h2>交易记录</h2>` + tradeTable(d.trades, { readonly: true }) +
@@ -445,7 +479,7 @@ function positionTable(etfs) {
   if (!rows.length) return `<div class="panel empty">还没有关联 ETF 的买入记录。</div>`;
   // 手机上每行变成卡片:class="head" 为卡片标题,class="more" 的字段点击卡片后才展开
   let h = `<div class="panel scroll cardwrap"><table class="cards"><thead><tr><th class="left">ETF</th><th>现价</th><th>持仓</th><th>成本</th><th>平均成本价</th><th>市值</th>
-    <th>ETF 浮盈</th><th>指数口径浮盈</th><th>偏差</th><th>较上次买入(ETF/指数)</th><th>较平均成本</th><th>已实现 ETF/指数</th></tr></thead><tbody>`;
+    <th>ETF 浮盈</th><th>指数口径浮盈</th><th>偏差</th><th>较上次买入(ETF/指数)</th><th>较平均成本</th><th>已实现 ETF/指数</th><th>年化 XIRR</th></tr></thead><tbody>`;
   for (const e of rows) {
     const p = e.position;
     // 列顺序与表头一致(桌面端不变);手机端靠 class 重新排布
@@ -460,7 +494,8 @@ function positionTable(etfs) {
       <td data-label="偏差" class="full">${pnlHtml(p.deviation)}</td>
       <td data-label="较上次买入 ETF/指数" class="more full">${pct(p.vs_last_buy_pct)} / ${pct(p.index_vs_last_buy_pct)}</td>
       <td data-label="较平均成本" class="more">${pct(p.vs_avg_cost_pct)}</td>
-      <td data-label="已实现 ETF/指数" class="more full">${pnlHtml(p.realized_etf)} / ${pnlHtml(p.realized_index)}</td></tr>`;
+      <td data-label="已实现 ETF/指数" class="more full">${pnlHtml(p.realized_etf)} / ${pnlHtml(p.realized_index)}</td>
+      <td data-label="年化 XIRR" class="more">${isNum(p.xirr) ? `<span class="${cls(p.xirr)}">${pct(p.xirr)}</span>${p.xirr_days < 30 ? ` <small class="muted">(${p.xirr_days}天)</small>` : ""}` : "—"}</td></tr>`;
   }
   return h + `</tbody></table></div>`;
 }
@@ -544,7 +579,11 @@ async function viewTrades() {
       <div class="stat"><div class="label">指数口径浮动盈亏</div><div class="val">${pnlHtml(t.index_pnl, t.index_pnl_pct)}</div></div>
       <div class="stat"><div class="label">偏差(ETF-指数)</div><div class="val">${pnlHtml(t.deviation)}</div></div>
       <div class="stat"><div class="label">已实现 ETF / 指数</div><div class="val">${pnlHtml(t.realized_etf)} / ${pnlHtml(t.realized_index)}</div></div>
+      ${xirrStat(t)}
     </div>${unlinkedNote(t)}</div>
+    <div class="panel"><h2 style="margin-top:0">资产与盈亏曲线</h2>
+      <div class="muted small" style="margin-bottom:6px">按每个交易日回放你的持仓:市值(实线)、累计净投入 = 买入花的钱 - 卖出收回的钱(虚线)、累计盈亏 = 市值 - 净投入(红色,右轴)。ETF 口径,含手续费。</div>
+      <div id="pcurve" class="chart"></div></div>
     <div class="panel"><h2 id="form-title" style="margin-top:0">新增交易</h2>
     <form id="trade-form" class="row">
       <label class="f">场内 ETF 代码<input type="text" name="etf_code" list="etf-list" maxlength="6" inputmode="numeric" pattern="\\d{6}" placeholder="如 513100" autocomplete="off" required style="width:110px"></label>
@@ -571,6 +610,7 @@ async function viewTrades() {
   if (!indices.length) html = `<div class="empty">还没有监控的指数,请先到「设置」添加指数。</div>`;
   $app.innerHTML = html;
   if (!indices.length) return;
+  drawCurve().catch(() => { const b = document.getElementById("pcurve"); if (b) b.innerHTML = '<div class="empty">曲线加载失败</div>'; });
 
   const form = document.getElementById("trade-form");
   const hint = document.getElementById("etf-hint");

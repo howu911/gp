@@ -387,6 +387,12 @@ def api_trades():
     return {"trades": rows, "summary": summary}
 
 
+@app.get("/api/portfolio/curve")
+def api_portfolio_curve():
+    with db.session() as conn:
+        return service.portfolio_curve(conn)
+
+
 def _insert_checked(conn, items: list[dict]) -> None:
     for it in items:
         conn.execute(
