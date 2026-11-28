@@ -169,3 +169,7 @@ details summary { cursor: pointer; }
   .ch-row .ch-on { flex-direction: row; justify-content: flex-start; }
   table.cards td.left details { display: block; }
 }
+
+/* 估值 */
+.tag.val-low { background: #e6f0fb; color: #1f6fb2; } .tag.val-mid { background: #eef0f3; color: var(--muted); } .tag.val-high { background: #fff1dd; color: #b26a00; }
+.val-row { margin-top: 6px; font-size: 13px; }

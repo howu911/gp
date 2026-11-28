@@ -45,6 +45,15 @@ CREATE TABLE IF NOT EXISTS trades (
     note      TEXT NOT NULL DEFAULT '',
     index_point REAL                -- 成交时的指数点位(手填,可空;空则自动取参考收盘点位)
 );
+CREATE TABLE IF NOT EXISTS valuations (            -- 指数估值快照(PE/PB 及百分位,每天一条,来自蛋卷基金)
+    index_id    TEXT NOT NULL REFERENCES indices(id) ON DELETE CASCADE,
+    date        TEXT NOT NULL,
+    pe          REAL, pb REAL,
+    pe_pct      REAL, pb_pct REAL,                -- 历史百分位 0~100
+    roe         REAL, yield REAL, bond_yield REAL,  -- 百分数
+    level       TEXT,                             -- low / mid / high
+    PRIMARY KEY (index_id, date)
+);
 CREATE TABLE IF NOT EXISTS notify_log (            -- 通知发送记录(只保留最近 300 条)
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     ts           TEXT NOT NULL,

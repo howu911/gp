@@ -7,7 +7,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 
-from . import notify, service
+from . import notify, service, valuation
 
 WEEK = "一二三四五六日"
 NEAR_TIER = 1.0        # 距下一档不足这么多个百分点时,列入"重点关注"
@@ -44,7 +44,8 @@ def _drawdown_lines(cards: list[dict]) -> list[str]:
         if not a:
             continue
         tier = f" 已触发 {a['tier']['drawdown']}% 档(建议加仓 {a['tier']['add_pct']}%)" if a["tier"] else ""
-        lines.append(f"· {c['index']['name']} {a['drawdown']:.2f}%{tier}")
+        val = valuation.brief(c.get("valuation"))
+        lines.append(f"· {c['index']['name']} {a['drawdown']:.2f}%{tier}" + (f"\n   估值:{val}" if val else ""))
     return lines
 
 

@@ -192,6 +192,13 @@ function etfCardHtml(e) {
     <div class="today-row"><span class="today" data-qetf="${esc(e.code)}"></span></div>${kv}</a>`;
 }
 
+// 估值:PE/PB 与历史百分位(蛋卷口径)。百分位越低越便宜
+function valTag(v) { return v && v.level ? `<span class="tag val-${esc(v.level)}">${esc(v.level_text)}</span>` : ""; }
+function valBrief(v) {
+  const one = (name, x, p, d) => isNum(x) ? `${name} ${x.toFixed(d)}${isNum(p) ? `<small class="muted"> · ${p.toFixed(0)}%</small>` : ""}` : "";
+  return [one("PE", v.pe, v.pe_pct, 1), one("PB", v.pb, v.pb_pct, 2)].filter(Boolean).join("　");
+}
+
 function cardHtml(c, tiers) {
   const a = c.analysis, idx = c.index;
   if (!a) {
@@ -226,6 +233,7 @@ function cardHtml(c, tiers) {
     ${badge}
     <div class="bar" title="距下一档进度"><i style="width:${ratio}%"></i></div>
     <div class="muted small">${nxt ? `距 ${nxt.drawdown}% 档还差 ${a.to_next_tier.toFixed(2)} 个百分点` : "已触发最深一档"}</div>
+    ${c.valuation ? `<div class="val-row" title="PE/PB 后面的百分数是历史百分位,越低越便宜(蛋卷基金口径,${esc(c.valuation.date)})">${valBrief(c.valuation)} ${valTag(c.valuation)}</div>` : ""}
     <div class="kv">
       <span>最新点位</span><span>${num(a.last_close)}</span>
       <span>历史高点</span><span>${num(a.ath_close)} (${esc(a.ath_date)})</span>
@@ -318,6 +326,18 @@ function bindEtfManage(d) {
   });
 }
 
+function valuationPanel(v) {
+  if (!v) return `<div class="panel muted small">暂无估值数据(该指数不在蛋卷基金的估值覆盖范围内,或还没拉取成功)。</div>`;
+  const st = (label, val, sub) => `<div class="stat"><div class="label">${label}</div><div class="val">${val}</div>${sub ? `<div class="small muted">${sub}</div>` : ""}</div>`;
+  const pctTxt = p => isNum(p) ? `历史百分位 ${p.toFixed(0)}%` : "";
+  return `<div class="panel"><div class="toolbar" style="margin-bottom:6px"><b>估值</b> ${valTag(v)}<span class="muted small">${esc(v.date)} · 蛋卷基金</span></div><div class="stats">
+    ${st("市盈率 PE", isNum(v.pe) ? v.pe.toFixed(2) : "—", pctTxt(v.pe_pct))}
+    ${st("市净率 PB", isNum(v.pb) ? v.pb.toFixed(2) : "—", pctTxt(v.pb_pct))}
+    ${st("股息率", isNum(v.yield) ? v.yield.toFixed(2) + "%" : "—")}
+    ${st("ROE", isNum(v.roe) ? v.roe.toFixed(2) + "%" : "—")}
+  </div><div class="muted small" style="margin-top:8px">百分位越低表示相对自身历史越便宜(约近 10 年的窗口,由蛋卷基金计算),只说明“贵不贵”,不预测涨跌;估值要和回撤一起看。每天早上自动更新,点「刷新行情」也会更新。</div></div>`;
+}
+
 async function viewIndex(id) {
   $app.innerHTML = `<div class="empty">加载中…</div>`;
   const d = await api("/api/indices/" + encodeURIComponent(id));
@@ -335,6 +355,7 @@ async function viewIndex(id) {
     <div class="stat"><div class="label">最大回撤</div><div class="val">${pct(a.max_drawdown)}</div><div class="small muted">${esc(a.max_dd_peak_date)} → ${esc(a.max_dd_trough_date)}</div></div>
     <div class="stat"><div class="label">加仓档位</div><div class="val" style="font-size:15px">${esc(tierTxt)}</div></div>
   </div></div>
+  ${valuationPanel(d.valuation)}
   <h2>当日分时</h2>
   <div class="panel"><div class="toolbar" id="it-tabs">${[{ kind: "index", id: d.index.id, label: d.index.name + "(指数)" },
       ...shown.map(e => ({ kind: "etf", id: e.code, label: `${e.name} ${e.code}` }))]

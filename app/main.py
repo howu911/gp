@@ -13,7 +13,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import alerts, backup, db, intraday, market, notify, reports, service
+from . import alerts, backup, db, intraday, market, notify, reports, service, valuation
 from .ledger import OversellError
 
 log = logging.getLogger("gp")
@@ -34,11 +34,12 @@ def run_refresh(only: str | None = None) -> dict:
                 messages += notify.check_system(conn, results)       # 行情刷新失败 / 数据停更告警
             except Exception:  # noqa: BLE001 - 告警本身出错不能影响刷新结果
                 log.exception("系统告警检查失败")
+            val = valuation.refresh(conn)                            # 指数估值(失败只记日志,不算行情故障)
             db.set_setting(conn, "last_refresh", {
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "results": results,
             })
-        return {"busy": False, "results": results, "messages": messages}
+        return {"busy": False, "results": results, "messages": messages, "valuation": val}
     finally:
         _refresh_lock.release()
 
@@ -53,6 +54,14 @@ def _safe_backup(min_interval: float = 0) -> None:
                 notify.notify_backup_failure(conn, f"{type(e).__name__}: {e}")
         except Exception:  # noqa: BLE001 - 连通知都失败(比如数据库本身坏了)只能留日志
             log.exception("备份失败通知也未能发出")
+
+
+def _job_valuation() -> None:
+    try:
+        with db.session() as conn:
+            valuation.refresh(conn)
+    except Exception:  # noqa: BLE001
+        log.exception("估值刷新失败")
 
 
 def _job_move_alerts() -> None:
@@ -92,6 +101,13 @@ def sync_report_jobs() -> None:
                                args=[kind], id=job_id, misfire_grace_time=1800, coalesce=True)
 
 
+def _startup_valuation() -> None:
+    with db.session() as conn:
+        fresh = valuation.last_fetch_date(conn) == datetime.now(notify.BJT).strftime("%Y-%m-%d")
+    if not fresh:
+        _job_valuation()
+
+
 def _start_scheduler() -> None:
     global _scheduler
     cfg = db.load_config().get("schedule", {}) or {}
@@ -109,6 +125,10 @@ def _start_scheduler() -> None:
             hh, mm = str(cfg.get(key, "16:30" if key == "cn_close" else "07:30")).split(":")
             _scheduler.add_job(run_refresh, CronTrigger(day_of_week=dow, hour=int(hh), minute=int(mm)),
                                id=key, misfire_grace_time=3600, coalesce=True)
+    # 指数估值:每天早上更新一次(早报 08:30 之前);启动时若今天还没拉过,马上补一次
+    _scheduler.add_job(_job_valuation, CronTrigger(hour=8, minute=20), id="valuation",
+                       misfire_grace_time=3600, coalesce=True)
+    _scheduler.add_job(_startup_valuation, "date", id="valuation_boot")
     # 盘中异动检查:每分钟一次(休市时直接返回);不与行情刷新开关绑定
     _scheduler.add_job(_job_move_alerts, "interval", seconds=60, id="move_alerts", max_instances=1, coalesce=True)
     _scheduler.start()
@@ -438,6 +458,19 @@ def api_restore_trade(trade_id: int):
         except ValueError as e:
             raise bad(str(e)) from None
     return {"ok": True, "restored": d}
+
+
+@app.get("/api/valuation")
+def api_valuation():
+    """每个指数最近一次估值快照(PE/PB/百分位/股息率);没有数据的指数不在其中。"""
+    with db.session() as conn:
+        return valuation.latest(conn)
+
+
+@app.get("/api/valuation/{index_id}/history")
+def api_valuation_history(index_id: str):
+    with db.session() as conn:
+        return valuation.history(conn, index_id)
 
 
 @app.get("/api/backups")

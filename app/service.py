@@ -9,7 +9,7 @@ import re
 import sqlite3
 from datetime import datetime
 
-from . import db, intraday, ledger, market
+from . import db, intraday, ledger, market, valuation
 from .drawdown import Series, analyze, match_tier, next_tier
 from .market import load_series
 
@@ -52,6 +52,7 @@ def dashboard(conn: sqlite3.Connection) -> dict:
     ctx = load_context(conn)
     _rows, summary = compute_pnl(conn, ctx)
     cards = []
+    vals = valuation.latest(conn)
     for idx in ctx["indices"]:
         a = analyze(ctx["series"][idx["id"]], ctx["tiers"])
         etfs, hidden = [], 0
@@ -64,7 +65,7 @@ def dashboard(conn: sqlite3.Connection) -> dict:
             etfs.append({**e, "latest_price": ctx["etf_latest"].get(e["code"]),
                          "position": summary["by_etf"].get(e["code"])})
         cards.append({"index": idx, "analysis": a, "etfs": etfs, "hidden_etfs": hidden,
-                      "position": summary["by_index"].get(idx["id"])})
+                      "position": summary["by_index"].get(idx["id"]), "valuation": vals.get(idx["id"])})
     # 回撤从深到浅;没有数据的排在最后
     cards.sort(key=lambda c: c["analysis"]["drawdown"] if c["analysis"] else 1e9)
     # 没有关联指数的 ETF(如黄金):单独列出,只有 ETF 口径
@@ -197,6 +198,7 @@ def index_detail(conn: sqlite3.Connection, index_id: str) -> dict | None:
         "drawdowns": [round(x, 4) for x in s.drawdowns()],
         "trades": trades,
         "position": summary["by_index"].get(index_id),
+        "valuation": valuation.latest(conn).get(index_id),
         "etfs": [{**e, "latest_price": ctx["etf_latest"].get(e["code"]),
                   "position": summary["by_etf"].get(e["code"])}
                  for e in ctx["etfs"] if e["index_id"] == index_id],
