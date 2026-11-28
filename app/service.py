@@ -9,8 +9,8 @@ import re
 import sqlite3
 from datetime import datetime
 
-from . import db, ledger, market
-from .drawdown import Series, analyze
+from . import db, intraday, ledger, market
+from .drawdown import Series, analyze, match_tier, next_tier
 from .market import load_series
 
 
@@ -65,6 +65,63 @@ def dashboard(conn: sqlite3.Connection) -> dict:
     # 回撤从深到浅;没有数据的排在最后
     cards.sort(key=lambda c: c["analysis"]["drawdown"] if c["analysis"] else 1e9)
     return {"tiers": ctx["tiers"], "cards": cards, "total": summary["total"]}
+
+
+def quotes(conn: sqlite3.Connection) -> dict:
+    """仪表盘用:所有指数/ETF 的当日涨跌(一次批量请求),以及指数的"实时参考回撤"。
+
+    参考回撤 = 实时价相对"已入库日线的历史最高收盘"(实时价更高则以实时价为新高)的回撤。
+    它只用于展示,不参与档位通知(通知只认日线收盘,避免盘中波动反复触发)。
+    行情接口失败时返回 ok=False 和空数据,仪表盘照常显示。
+    """
+    indices = [dict(r) for r in conn.execute("SELECT * FROM indices ORDER BY sort, id")]
+    etfs = [dict(r) for r in conn.execute("SELECT * FROM etfs ORDER BY code")]
+    idx_map = {i["id"]: intraday.index_codes(i["source"], i["symbol"]) for i in indices}
+    etf_map = {e["code"]: intraday.etf_codes(e["code"]) for e in etfs}
+    codes = [m["quote"] for m in list(idx_map.values()) + list(etf_map.values()) if m]
+    try:
+        q, stale = intraday.get_quotes(codes)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e), "stale": False, "indices": {}, "etfs": {}}
+
+    tiers = db.get_setting(conn, "tiers", []) or []
+    out_idx = {}
+    for i in indices:
+        m, quote = idx_map[i["id"]], None
+        if m:
+            quote = q.get(m["quote"])
+        if not quote:
+            continue
+        item = dict(quote)
+        peak = conn.execute("SELECT MAX(close) AS p FROM prices WHERE kind='index' AND code=?", (i["id"],)).fetchone()["p"]
+        if peak:
+            peak = max(peak, quote["price"])
+            dd = (quote["price"] / peak - 1) * 100
+            tier, nxt = match_tier(dd, tiers), next_tier(dd, tiers)
+            item["live_dd"] = dd
+            item["live_tier"] = tier
+            item["live_to_next"] = (dd - nxt["drawdown"]) if nxt else None
+        out_idx[i["id"]] = item
+    out_etf = {code: q[m["quote"]] for code, m in etf_map.items() if m["quote"] in q}
+    return {"ok": True, "stale": stale, "indices": out_idx, "etfs": out_etf}
+
+
+def intraday_detail(conn: sqlite3.Connection, kind: str, key: str) -> dict | None:
+    """详情页用:一个指数或 ETF 当日(或最近交易日)的分时。不存在返回 None。"""
+    if kind == "index":
+        row = conn.execute("SELECT * FROM indices WHERE id = ?", (key,)).fetchone()
+        m = intraday.index_codes(row["source"], row["symbol"]) if row else None
+        name = row["name"] if row else None
+    elif kind == "etf":
+        row = conn.execute("SELECT * FROM etfs WHERE code = ?", (key,)).fetchone()
+        m = intraday.etf_codes(row["code"]) if row else None
+        name = row["name"] if row else None
+    else:
+        return None
+    if not row or not m:
+        return None
+    data, stale = intraday.get_minute(m["minute"], m["us"])
+    return {**data, "kind": kind, "id": key, "name": name or data["name"], "stale": stale}
 
 
 def index_reference(conn: sqlite3.Connection, index_id: str, date: str,

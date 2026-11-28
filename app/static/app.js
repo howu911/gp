@@ -89,6 +89,87 @@ async function viewDashboard() {
   html += `</div>`;
   if (!d.cards.length) html = `<div class="empty">还没有监控的指数,请到「设置」添加。</div>`;
   $app.innerHTML = html;
+  if (d.cards.length) { fillQuotes(); startLive(fillQuotes); }   // 卡片先出来,当日涨跌异步补上,之后每 30 秒更新
+}
+
+// ---------- 当日涨跌 / 分时 ----------
+let liveTimer = null, ichart = null;
+const clearLive = () => { if (liveTimer) { clearInterval(liveTimer); liveTimer = null; } };
+// 页面可见时每 30 秒调用一次(后端有缓存:盘中 15~30 秒,收盘后 10 分钟,所以不会频繁打上游)
+function startLive(fn) { clearLive(); liveTimer = setInterval(() => { if (!document.hidden) fn(); }, 30000); }
+
+const todayHtml = q => !q ? "—" : `今日 <b class="${cls(q.pct)}">${pct(q.pct)}</b> <span class="muted small">${esc((q.time || "").slice(5))}</span>`;
+
+async function fillQuotes() {
+  let r;
+  try { r = await api("/api/quotes"); } catch (_) { return; }
+  $app.querySelectorAll("[data-qidx]").forEach(el => {
+    const q = r.ok ? r.indices[el.dataset.qidx] : null;
+    if (!q) { el.innerHTML = `<span class="muted small">当日行情暂不可用</span>`; return; }
+    let h = todayHtml(q) + (r.stale ? ` <span class="muted small" title="行情源暂时不可用,显示的是上一份数据">⚠延迟</span>` : "");
+    // 实时价比已入库的日线更新(盘中,或美股日线滞后)时,补一行"实时参考回撤";仅展示,不触发通知
+    if (isNum(q.live_dd) && q.date > (el.dataset.last || "")) {
+      const t = q.live_tier ? ` · 已达 ${q.live_tier.drawdown}% 档` : (isNum(q.live_to_next) ? ` · 距下一档 ${q.live_to_next.toFixed(2)} 点` : "");
+      h += `<div class="live-dd" title="用实时价相对历史最高收盘计算,仅供参考,不触发通知">实时参考回撤 <b class="${q.live_dd < 0 ? "down" : ""}">${pct(q.live_dd)}</b>${t}</div>`;
+    }
+    el.innerHTML = h;
+  });
+  $app.querySelectorAll("[data-qetf]").forEach(el => { el.innerHTML = r.ok ? todayHtml(r.etfs[el.dataset.qetf]) : ""; });
+}
+
+// 详情页的当日分时:标签页切换 指数 / 关联 ETF
+async function loadIntraday(kind, id, quiet = false) {
+  const info = document.getElementById("it-info"), box = document.getElementById("ichart");
+  if (!info || !box) return;
+  let d;
+  try { d = await api(`/api/intraday?kind=${kind}&id=${encodeURIComponent(id)}`); }
+  catch (e) { if (!quiet) { info.innerHTML = `<span class="up">${esc(e.message)}</span>`; if (ichart) { ichart.dispose(); ichart = null; } } return; }
+  if (!document.getElementById("ichart")) return;   // 请求期间已切换页面
+  const dg = kind === "etf" ? 3 : 2;
+  info.innerHTML = `<b>${esc(d.name)}</b> · 交易日 ${esc(d.date)}${d.us ? "(美东日期,北京时间夜间交易)" : ""}
+    · 最新 <b class="${cls(d.change)}">${num(d.last, dg)}</b> <span class="${cls(d.change)}">${isNum(d.change) ? (d.change > 0 ? "+" : "") + num(d.change, dg) : ""} (${pct(d.pct)})</span>
+    · 昨收 ${num(d.prev_close, dg)} ${d.open ? `<span class="badge" style="background:#d93025">交易中</span>` : `<span class="muted small">(非交易时段,显示最近一个交易日)</span>`}
+    ${d.stale ? `<span class="muted small" title="行情源暂时不可用,显示的是上一份数据">⚠数据延迟</span>` : ""}`;
+  drawIntraday(d, dg);
+}
+
+function drawIntraday(d, dg) {
+  if (ichart) { ichart.dispose(); ichart = null; }
+  ichart = echarts.init(document.getElementById("ichart"));
+  const mobile = window.matchMedia("(max-width: 720px)").matches;
+  const times = d.points.map(p => p[0]), prices = d.points.map(p => p[1]), vols = d.points.map(p => p[2]);
+  const prev = d.prev_close, hasPrev = isNum(prev);
+  const color = hasPrev ? (d.last >= prev ? "#d93025" : "#1e8e3e") : "#2f6fed";   // 红涨绿跌
+  let lo = Math.min(...prices), hi = Math.max(...prices);
+  if (hasPrev) {   // 昨收居中,上下对称,和常见分时图一致;右轴显示相对昨收的涨跌幅
+    const dev = Math.max(Math.abs(hi - prev), Math.abs(lo - prev)) || prev * 0.001;
+    lo = prev - dev * 1.1; hi = prev + dev * 1.1;
+  } else { const pad = (hi - lo) * 0.1 || hi * 0.001; lo -= pad; hi += pad; }
+  const side = mobile ? 54 : 70;
+  ichart.setOption({
+    animation: false, textStyle: { fontSize: mobile ? 11 : 12 },
+    axisPointer: { link: [{ xAxisIndex: "all" }] },
+    tooltip: { trigger: "axis", confine: true, formatter: ps => {
+      const i = ps[0].dataIndex, p = prices[i];
+      return `${times[i]}<br>价格 ${num(p, dg)}` + (hasPrev ? `<br>涨跌 <span class="${cls(p - prev)}">${pct((p / prev - 1) * 100)}</span>` : "") + `<br>成交量 ${num(vols[i], 0)}`;
+    } },
+    grid: [{ left: side, right: side, top: 12, height: "62%" }, { left: side, right: side, top: "78%", height: "14%" }],
+    xAxis: [{ type: "category", data: times, gridIndex: 0, boundaryGap: false, axisLabel: { show: false }, axisTick: { show: false } },
+            { type: "category", data: times, gridIndex: 1, boundaryGap: true,
+              axisLabel: { interval: (i, v) => v === "09:30" || (v.endsWith(":00") && (!mobile || +v.slice(0, 2) % 2 === 0)) } }],
+    yAxis: [{ type: "value", gridIndex: 0, min: lo, max: hi, splitNumber: 4, axisLabel: { formatter: v => num(v, dg) }, splitLine: { lineStyle: { color: "#eef0f3" } } },
+            { type: "value", gridIndex: 0, position: "right", min: lo, max: hi, splitNumber: 4, splitLine: { show: false },
+              axisLabel: { formatter: v => hasPrev ? pct((v / prev - 1) * 100) : "", color: color } },
+            { type: "value", gridIndex: 1, axisLabel: { show: false }, splitLine: { show: false } }],
+    series: [
+      { name: "价格", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: prices, showSymbol: false, lineStyle: { width: 1.5, color },
+        areaStyle: { color, opacity: 0.08 },
+        markLine: hasPrev ? { symbol: "none", silent: true, lineStyle: { type: "dashed", color: "#9aa5b1" },
+          data: [{ yAxis: prev }], label: { formatter: "昨收 " + num(prev, dg), position: "insideStartTop" } } : undefined },
+      { name: "成交量", type: "bar", xAxisIndex: 1, yAxisIndex: 2, data: vols,
+        itemStyle: { color: p => (prices[p.dataIndex] >= (prices[p.dataIndex - 1] ?? prices[p.dataIndex]) ? "#d93025" : "#1e8e3e") } },
+    ],
+  });
 }
 
 function cardHtml(c, tiers) {
@@ -106,10 +187,10 @@ function cardHtml(c, tiers) {
   for (const e of c.etfs) {
     const p = e.position;
     if (!p || !p.buy_count) {
-      pos += `<div class="muted small">${esc(e.name)} ${esc(e.code)} · 现价 ${num(e.latest_price, 3)} · 暂无买入</div>`;
+      pos += `<div class="muted small">${esc(e.name)} ${esc(e.code)} · 现价 ${num(e.latest_price, 3)} · 暂无买入 <span class="today" data-qetf="${esc(e.code)}"></span></div>`;
       continue;
     }
-    pos += `<div style="margin-top:6px"><b>${esc(e.name)}</b> <span class="muted">${esc(e.code)} · 现价 ${num(e.latest_price, 3)}</span>
+    pos += `<div style="margin-top:6px"><b>${esc(e.name)}</b> <span class="muted">${esc(e.code)} · 现价 ${num(e.latest_price, 3)}</span> <span class="today" data-qetf="${esc(e.code)}"></span>
       <div class="kv">
         <span>持仓 / 成本</span><span>${num(p.qty, 0)} 份 / ${num(p.cost)}</span>
         <span>ETF 浮盈</span><span>${pnlHtml(p.float_pnl, p.float_pnl_pct)}</span>
@@ -121,6 +202,7 @@ function cardHtml(c, tiers) {
   return `<a class="card tier-${lvl}" href="#/index/${esc(idx.id)}">
     <div class="head"><span class="name">${esc(idx.name)}</span><span class="muted small">${esc(a.last_date)}</span></div>
     <div class="dd ${a.drawdown < 0 ? "down" : ""}">${pct(a.drawdown)}</div>
+    <div class="today-row" data-qidx="${esc(idx.id)}" data-last="${esc(a.last_date)}"></div>
     ${badge}
     <div class="bar" title="距下一档进度"><i style="width:${ratio}%"></i></div>
     <div class="muted small">${nxt ? `距 ${nxt.drawdown}% 档还差 ${a.to_next_tier.toFixed(2)} 个百分点` : "已触发最深一档"}</div>
@@ -152,6 +234,12 @@ async function viewIndex(id) {
     <div class="stat"><div class="label">最大回撤</div><div class="val">${pct(a.max_drawdown)}</div><div class="small muted">${esc(a.max_dd_peak_date)} → ${esc(a.max_dd_trough_date)}</div></div>
     <div class="stat"><div class="label">加仓档位</div><div class="val" style="font-size:15px">${esc(tierTxt)}</div></div>
   </div></div>
+  <h2>当日分时</h2>
+  <div class="panel"><div class="toolbar" id="it-tabs">${[{ kind: "index", id: d.index.id, label: d.index.name + "(指数)" },
+      ...d.etfs.map(e => ({ kind: "etf", id: e.code, label: `${e.name} ${e.code}` }))]
+      .map((t, i) => `<button class="btn sm${i ? "" : " on"}" data-itab="${i}" data-kind="${t.kind}" data-id="${esc(t.id)}">${esc(t.label)}</button>`).join("")}</div>
+    <div id="it-info" class="muted small" style="margin-bottom:6px">加载中…</div><div id="ichart" class="chart ichart"></div></div>
+  <h2>历史走势与回撤</h2>
   <div class="panel"><div class="toolbar">
     <button class="btn sm" data-range="1">近 1 年</button><button class="btn sm" data-range="3">近 3 年</button>
     <button class="btn sm" data-range="5">近 5 年</button><button class="btn sm" data-range="0">全部</button>
@@ -161,6 +249,14 @@ async function viewIndex(id) {
   html += `<h2>关联 ETF 的交易记录</h2>` + tradeTable(d.trades, { readonly: true });
   $app.innerHTML = html;
   drawChart(d);
+  // 分时:默认显示指数本身;切换标签后每 30 秒自动刷新当前标签
+  const pickTab = b => {
+    $app.querySelectorAll("[data-itab]").forEach(x => x.classList.toggle("on", x === b));
+    loadIntraday(b.dataset.kind, b.dataset.id);
+    startLive(() => loadIntraday(b.dataset.kind, b.dataset.id, true));
+  };
+  $app.querySelectorAll("[data-itab]").forEach(b => b.addEventListener("click", () => pickTab(b)));
+  pickTab($app.querySelector("[data-itab]"));
   $app.querySelectorAll("[data-range]").forEach(b => b.addEventListener("click", () => zoomRange(d, +b.dataset.range)));
 }
 
@@ -216,7 +312,7 @@ function drawChart(d) {
       { name: "买入回撤", type: "scatter", xAxisIndex: 1, yAxisIndex: 1, data: ddMarks, symbolSize: 10, itemStyle: { color: "#d93025", borderColor: "#fff", borderWidth: 1.5 }, z: 5 },
     ],
   });
-  window.onresize = () => chart && chart.resize();
+  window.onresize = () => { if (chart) chart.resize(); if (ichart) ichart.resize(); };
 }
 
 function positionTable(etfs) {
@@ -610,7 +706,9 @@ document.addEventListener("click", ev => {
 // ---------- 路由 ----------
 async function route() {
   const h = location.hash || "#/";
+  clearLive();   // 离开页面就停止自动刷新
   if (chart) { chart.dispose(); chart = null; }
+  if (ichart) { ichart.dispose(); ichart = null; }
   let name = "dashboard";
   try {
     if (h.startsWith("#/index/")) await viewIndex(decodeURIComponent(h.slice(8)));

@@ -99,6 +99,26 @@ def api_dashboard():
         return service.dashboard(conn)
 
 
+@app.get("/api/quotes")
+def api_quotes():
+    """当日涨跌 + 实时参考回撤。行情源失败时 ok=false,不影响仪表盘其余内容。"""
+    with db.session() as conn:
+        return service.quotes(conn)
+
+
+@app.get("/api/intraday")
+def api_intraday(kind: str = "index", id: str = ""):
+    """某个指数/ETF 的当日(或最近交易日)分时走势。"""
+    with db.session() as conn:
+        try:
+            d = service.intraday_detail(conn, kind, id)
+        except Exception as e:  # noqa: BLE001 - 第三方行情接口失败
+            raise bad(f"分时行情获取失败:{e}", 502)
+    if d is None:
+        raise bad("指数或 ETF 不存在", 404)
+    return d
+
+
 @app.get("/api/indices/{index_id}")
 def api_index_detail(index_id: str):
     with db.session() as conn:
