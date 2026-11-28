@@ -13,7 +13,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import backup, db, market, notify, service
+from . import alerts, backup, db, intraday, market, notify, reports, service
 from .ledger import OversellError
 
 log = logging.getLogger("gp")
@@ -30,6 +30,10 @@ def run_refresh(only: str | None = None) -> dict:
         with db.session() as conn:
             results = market.refresh_all(conn, only)
             messages = notify.check_and_notify(conn)
+            try:
+                messages += notify.check_system(conn, results)       # 行情刷新失败 / 数据停更告警
+            except Exception:  # noqa: BLE001 - 告警本身出错不能影响刷新结果
+                log.exception("系统告警检查失败")
             db.set_setting(conn, "last_refresh", {
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "results": results,
@@ -44,6 +48,43 @@ def _safe_backup(min_interval: float = 0) -> None:
         backup.make_backup(min_interval)
     except Exception:  # noqa: BLE001 - 备份失败不能影响服务
         log.exception("数据库备份失败")
+
+
+def _job_move_alerts() -> None:
+    if not (intraday.is_open(False) or intraday.is_open(True)):   # 休市时什么都不做,连数据库都不开
+        return
+    try:
+        with db.session() as conn:
+            alerts.check_moves(conn)
+    except Exception:  # noqa: BLE001
+        log.exception("异动检查失败")
+
+
+def _job_report(kind: str) -> None:
+    try:
+        with db.session() as conn:
+            reports.run_report(conn, kind)
+    except Exception:  # noqa: BLE001
+        log.exception("定时报告失败: %s", kind)
+
+
+def sync_report_jobs() -> None:
+    """按通知设置(时间/是否启用/仅工作日)重新注册早报和日报的定时任务;保存设置后立即生效。"""
+    if not _scheduler:
+        return
+    from apscheduler.triggers.cron import CronTrigger
+    with db.session() as conn:
+        rules = notify.get_config(conn)["rules"]
+    for kind in ("morning", "close"):
+        job_id = f"report_{kind}"
+        if _scheduler.get_job(job_id):
+            _scheduler.remove_job(job_id)
+        r = rules[kind]
+        if r["on"]:
+            hh, mm = r["time"].split(":")
+            _scheduler.add_job(_job_report, CronTrigger(day_of_week="mon-fri" if r["weekdays_only"] else "*",
+                                                        hour=int(hh), minute=int(mm)),
+                               args=[kind], id=job_id, misfire_grace_time=1800, coalesce=True)
 
 
 def _start_scheduler() -> None:
@@ -63,7 +104,10 @@ def _start_scheduler() -> None:
             hh, mm = str(cfg.get(key, "16:30" if key == "cn_close" else "07:30")).split(":")
             _scheduler.add_job(run_refresh, CronTrigger(day_of_week=dow, hour=int(hh), minute=int(mm)),
                                id=key, misfire_grace_time=3600, coalesce=True)
+    # 盘中异动检查:每分钟一次(休市时直接返回);不与行情刷新开关绑定
+    _scheduler.add_job(_job_move_alerts, "interval", seconds=60, id="move_alerts", max_instances=1, coalesce=True)
     _scheduler.start()
+    sync_report_jobs()
 
 
 @asynccontextmanager
@@ -485,14 +529,81 @@ def api_save_settings(body: dict = Body(...)):
     return {"ok": True}
 
 
-@app.post("/api/notify/test")
-def api_notify_test():
+# ---------- 通知 ----------
+
+@app.get("/api/notify/config")
+def api_notify_config():
     with db.session() as conn:
-        cfg = db.get_setting(conn, "notify", {}) or {}
-    if not cfg.get("webhook"):
-        raise bad("请先保存 webhook 地址")
+        return notify.public_config(notify.get_config(conn))
+
+
+@app.put("/api/notify/config")
+def api_notify_save(body: dict = Body(...)):
     try:
-        notify.send(cfg, "【回撤追踪】这是一条测试消息")
-    except Exception as e:  # noqa: BLE001
-        raise bad(f"发送失败:{e}") from None
+        with db.session() as conn:
+            cfg = notify.save_config(conn, body)
+    except ValueError as e:
+        raise bad(str(e)) from None
+    sync_report_jobs()
+    return notify.public_config(cfg)
+
+
+def _last_error(conn) -> str:
+    row = conn.execute("SELECT error FROM notify_log WHERE status = 'failed' ORDER BY id DESC LIMIT 1").fetchone()
+    return (row["error"] if row else "") or "未知错误"
+
+
+@app.post("/api/notify/test")
+def api_notify_test(body: dict | None = Body(None)):
+    """给指定渠道(不传则给所有渠道)发一条测试消息,不受总开关和免打扰限制。"""
+    cid = (body or {}).get("channel_id") or None
+    with db.session() as conn:
+        res = notify.deliver(conn, "test", "测试消息", "【回撤追踪】这是一条测试消息", force=True, channel_id=cid)
+        err = _last_error(conn) if res["failed"] else ""
+    if res["skipped"]:
+        raise bad("还没有可用的渠道:请先添加渠道并保存")
+    if res["failed"]:
+        raise bad(f"发送失败:{err}")
+    return {"ok": True, "sent": res["sent"]}
+
+
+@app.post("/api/notify/preview")
+def api_notify_preview(body: dict = Body(...)):
+    """按当前设置生成一份报告文字,不发送。"""
+    kind = body.get("kind")
+    if kind not in ("morning", "close"):
+        raise bad("kind 应为 morning 或 close")
+    with db.session() as conn:
+        return {"text": reports.build(conn, kind)}
+
+
+@app.post("/api/notify/send-report")
+def api_notify_send_report(body: dict = Body(...)):
+    """立即发送一份报告(忽略启用开关和休市判断)。"""
+    kind = body.get("kind")
+    if kind not in ("morning", "close"):
+        raise bad("kind 应为 morning 或 close")
+    with db.session() as conn:
+        res = reports.run_report(conn, kind, force=True)
+        err = _last_error(conn) if res.get("failed") else ""
+    if res.get("skipped"):
+        raise bad("没有可用的渠道:请先添加渠道并保存")
+    if res.get("failed"):
+        raise bad(f"发送失败:{err}")
+    return {"ok": True, "sent": res["sent"], "text": res["text"]}
+
+
+@app.get("/api/notify/log")
+def api_notify_log(limit: int = 50):
+    with db.session() as conn:
+        return notify.list_log(conn, max(1, min(limit, 300)))
+
+
+@app.post("/api/notify/log/{log_id}/resend")
+def api_notify_resend(log_id: int):
+    try:
+        with db.session() as conn:
+            notify.resend(conn, log_id)
+    except ValueError as e:
+        raise bad(str(e)) from None
     return {"ok": True}

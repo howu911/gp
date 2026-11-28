@@ -694,7 +694,6 @@ async function viewTrades() {
 async function viewSettings() {
   $app.innerHTML = `<div class="empty">加载中…</div>`;
   const s = await api("/api/settings");
-  const n = s.notify || {};
   const idxName = Object.fromEntries(s.indices.map(i => [i.id, i.name]));
   $app.innerHTML = `
   <div class="panel"><h2 style="margin-top:0">回撤档位</h2>
@@ -730,13 +729,8 @@ async function viewSettings() {
       <td><button class="btn sm" data-etfsave="${esc(e.code)}">保存</button> <button class="btn sm danger" data-etfdel="${esc(e.code)}">删除</button></td></tr>`).join("") || `<tr><td colspan="5" class="muted">暂无 ETF</td></tr>`}
     </tbody></table></div></div>
 
-  <div class="panel"><h2 style="margin-top:0">加仓档位通知</h2>
-    <form id="notify-form" class="row">
-      <label class="f">启用<select name="enabled"><option value="0">关闭</option><option value="1" ${n.enabled ? "selected" : ""}>开启</option></select></label>
-      <label class="f">类型<select name="type">${[["wecom", "企业微信机器人"], ["feishu", "飞书机器人"], ["generic", "通用 JSON POST"]].map(([v, l]) => `<option value="${v}" ${n.type === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
-      <label class="f">Webhook 地址<input type="text" name="webhook" class="wide" style="width:420px" value="${esc(n.webhook || "")}"></label>
-      <button class="btn primary" type="submit">保存</button><button class="btn" type="button" id="notify-test">发送测试消息</button></form>
-    <div class="muted small" style="margin-top:6px">每次刷新行情后检查:某个指数新跌破更深一档时推送一次;回撤收窄到未触发任何档位后重置。</div></div>`;
+  <div class="panel"><h2 style="margin-top:0">通知</h2>
+    <div class="muted">通知渠道、免打扰、分时异动、早报/日报等设置已搬到 <a href="#/notify">「通知」页</a>。</div></div>`;
 
   const tiersEl = document.getElementById("tiers");
   const tierRow = (t = { drawdown: -10, add_pct: 10 }) => {
@@ -796,16 +790,6 @@ async function viewSettings() {
       toast(r.ok ? "已添加并拉取行情" : `已添加,但行情拉取失败:${r.error}`, r.ok ? "ok" : "err"); viewSettings();
     } catch (e) { toast(e.message, "err"); btn.disabled = false; btn.textContent = "添加 ETF"; }
   });
-  const nf = document.getElementById("notify-form");
-  const notifyBody = () => { const f = Object.fromEntries(new FormData(nf)); return { notify: { enabled: f.enabled === "1", type: f.type, webhook: f.webhook } }; };
-  nf.addEventListener("submit", async ev => {
-    ev.preventDefault();
-    try { await api("/api/settings", { method: "PUT", json: notifyBody() }); toast("已保存", "ok"); } catch (e) { toast(e.message, "err"); }
-  });
-  document.getElementById("notify-test").addEventListener("click", async () => {
-    try { await api("/api/settings", { method: "PUT", json: notifyBody() }); await api("/api/notify/test", { method: "POST" }); toast("测试消息已发送", "ok"); }
-    catch (e) { toast(e.message, "err"); }
-  });
 }
 
 // 手机上表格是卡片列表:点击卡片展开/收起详情(点按钮、链接、输入框时不触发)
@@ -814,6 +798,150 @@ document.addEventListener("click", ev => {
   const tr = ev.target.closest("table.cards tr");
   if (tr && tr.parentElement.tagName === "TBODY") tr.classList.toggle("open");
 });
+
+// ---------- 通知页 ----------
+const NOTIFY_KINDS = { tier: "加仓档位", move: "分时异动", morning: "早报", close: "日报", system: "系统告警", test: "测试" };
+const NOTIFY_STATUS = { ok: ["成功", "ok"], failed: ["失败", "fail"], skipped: ["未发送", "skip"] };
+const CHANNEL_TYPES = [["wecom", "企业微信机器人"], ["feishu", "飞书机器人"], ["generic", "通用 JSON POST"]];
+
+function channelRowHtml(c = {}) {
+  const id = c.id || "";
+  return `<div class="ch-row" data-id="${esc(id)}" data-set="${c.webhook_set ? "1" : ""}">
+    <label class="f">名称<input type="text" data-f="name" value="${esc(c.name || "")}" placeholder="如:我的企业微信"></label>
+    <label class="f">类型<select data-f="type">${CHANNEL_TYPES.map(([v, l]) => `<option value="${v}" ${(c.type || "wecom") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <label class="f ch-url">Webhook 地址<input type="text" data-f="webhook" value="" placeholder="${c.webhook_set ? "已设置 " + esc(c.webhook_masked) + ",留空表示不修改" : "https://…"}" autocomplete="off"></label>
+    <label class="f ch-on"><span>启用</span><input type="checkbox" data-f="enabled" ${c.enabled !== false ? "checked" : ""}></label>
+    <div class="ch-btns"><button class="btn sm" type="button" data-chtest>发送测试</button> <button class="btn sm danger" type="button" data-chdel>删除</button></div>
+  </div>`;
+}
+
+async function viewNotify() {
+  $app.innerHTML = `<div class="empty">加载中…</div>`;
+  const [cfg, logs] = await Promise.all([api("/api/notify/config"), api("/api/notify/log?limit=30")]);
+  const r = cfg.rules, q = cfg.quiet;
+  const chk = (id, v) => `<input type="checkbox" id="${id}" ${v ? "checked" : ""}>`;
+  const sec = (rule, key, label) => `<label class="inl"><input type="checkbox" data-sec="${rule}.${key}" ${r[rule].sections[key] ? "checked" : ""}>${label}</label>`;
+  const report = (kind, title, desc, secs) => `
+    <div class="panel rule" data-rule="${kind}"><div class="rule-h"><label class="inl strong">${chk("r-" + kind + "-on", r[kind].on)}${title}</label></div>
+      <div class="muted small">${desc}</div>
+      <div class="toolbar" style="margin-top:8px">
+        <label class="inl">发送时间 <input type="time" id="r-${kind}-time" value="${esc(r[kind].time)}"></label>
+        <label class="inl">${chk("r-" + kind + "-wd", r[kind].weekdays_only)}仅交易日(周一至周五)</label></div>
+      <div class="toolbar">内容:${secs}</div>
+      <div class="toolbar"><button class="btn sm" type="button" data-preview="${kind}">预览</button>
+        <button class="btn sm" type="button" data-sendnow="${kind}">立即发送一份</button>
+        <span class="muted small">预览/立即发送使用「已保存」的设置</span></div>
+      <pre class="preview hidden" id="pv-${kind}"></pre></div>`;
+
+  const logRowsHtml = list => list.map(l => {
+    const [st, sc] = NOTIFY_STATUS[l.status] || [l.status, "skip"];
+    return `<tr><td class="left c-date">${esc(l.ts.slice(5, 16))}</td><td class="left">${esc(NOTIFY_KINDS[l.kind] || l.kind)}</td>
+      <td class="left">${esc(l.channel_name || "—")}</td><td><span class="tag ${sc}">${st}</span>${l.error ? `<div class="small muted">${esc(l.error)}</div>` : ""}</td>
+      <td class="left"><details><summary>${esc(l.title)}</summary><pre class="logtext">${esc(l.text)}</pre></details></td>
+      <td>${l.channel_id && l.status !== "skipped" ? `<button class="btn sm" data-resend="${l.id}">重发</button>` : ""}</td></tr>`;
+  }).join("");
+
+  $app.innerHTML = `
+  <div class="panel"><div class="toolbar" style="justify-content:space-between;margin:0">
+    <h2 style="margin:0">通知设置</h2><button class="btn primary" type="button" id="n-save">保存全部设置</button></div>
+    <div class="muted small" style="margin-top:6px">修改后点「保存全部设置」才会生效。没有启用的渠道时,什么消息都不会发。</div></div>
+
+  <div class="panel"><h2 style="margin-top:0">通知渠道</h2>
+    <div id="channels">${cfg.channels.map(channelRowHtml).join("")}</div>
+    <div class="toolbar"><button class="btn" type="button" id="ch-add">+ 添加渠道</button>
+      <span class="muted small">可添加多个(如企业微信 + 飞书),每条消息会发给所有已启用的渠道。新增/修改后请先保存,再点「发送测试」。</span></div></div>
+
+  <div class="panel"><h2 style="margin-top:0">总开关与免打扰</h2>
+    <div class="toolbar"><label class="inl strong">${chk("n-enabled", cfg.enabled)}开启通知</label></div>
+    <div class="toolbar"><label class="inl">${chk("q-on", q.on)}免打扰时段</label>
+      <input type="time" id="q-start" value="${esc(q.start)}"> 至 <input type="time" id="q-end" value="${esc(q.end)}">
+      <label class="inl">${chk("q-us", q.us_override)}美股指数夜间异动不受免打扰限制</label></div>
+    <div class="muted small">免打扰期间的消息不会发送(会在下方记录里标为「未发送」)。加仓档位提醒、早报/日报属于重要消息,不受免打扰影响。</div></div>
+
+  <div class="panel rule" data-rule="move"><div class="rule-h"><label class="inl strong">${chk("r-move-on", r.move.on)}分时涨跌幅异动</label></div>
+    <div class="muted small">盘中(含美股夜间)指数或 ETF 当日涨跌幅超过阈值时提醒;之后每多涨/跌一个「阶梯」再提醒一次,同一档位当天不重复。</div>
+    <div class="toolbar" style="margin-top:8px">
+      <label class="inl">指数 ± <input type="number" id="r-move-ip" step="0.1" min="0.1" value="${r.move.index_pct}" class="ni"> %</label>
+      <label class="inl">ETF ± <input type="number" id="r-move-ep" step="0.1" min="0.1" value="${r.move.etf_pct}" class="ni"> %</label>
+      <label class="inl">阶梯 <input type="number" id="r-move-st" step="0.1" min="0.1" value="${r.move.step}" class="ni"> %</label>
+      <label class="inl">方向 <select id="r-move-dir">${[["both", "涨跌都提醒"], ["down", "只提醒下跌"], ["up", "只提醒上涨"]].map(([v, l]) => `<option value="${v}" ${r.move.direction === v ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
+    <div class="muted small">监控范围:仪表盘上所有指数,以及设置里「显示」的 ETF。</div></div>
+
+  <div class="panel rule"><div class="rule-h"><label class="inl strong">${chk("r-tier-on", r.tier.on)}加仓档位提醒</label></div>
+    <div class="muted small">收盘数据刷新后,某指数回撤新跌破更深一档时提醒一次;回撤收窄到未触发任何档位后重置。</div></div>
+
+  ${report("morning", "早报", "每个交易日早上发一份:隔夜美股、各指数回撤总览、距下一档不远的重点关注、持仓概况。",
+    [sec("morning", "overnight", "隔夜美股"), sec("morning", "drawdown", "回撤总览"), sec("morning", "watch", "重点关注"), sec("morning", "holdings", "持仓")].join(""))}
+  ${report("close", "收盘日报", "收盘后发一份:今日涨跌、当日持仓盈亏估算、回撤与档位、持仓。非交易日自动跳过。",
+    [sec("close", "moves", "今日涨跌"), sec("close", "day_pnl", "当日盈亏"), sec("close", "drawdown", "回撤与档位"), sec("close", "holdings", "持仓")].join(""))}
+
+  <div class="panel rule"><div class="rule-h"><label class="inl strong">${chk("r-sys-on", r.system.on)}系统告警</label></div>
+    <div class="muted small">行情刷新失败,或某个指数数据超过 N 天没有更新时提醒(每种问题每天最多一条)。</div>
+    <div class="toolbar" style="margin-top:8px"><label class="inl">停更超过 <input type="number" id="r-sys-days" min="1" max="60" step="1" value="${r.system.stale_days}" class="ni"> 天</label></div></div>
+
+  <div class="panel cardwrap"><h2 style="margin-top:0">最近发送记录</h2>
+    <div class="scroll"><table class="cards"><thead><tr><th class="left">时间</th><th class="left">类型</th><th class="left">渠道</th><th>状态</th><th class="left">内容</th><th></th></tr></thead>
+    <tbody>${logRowsHtml(logs) || `<tr><td colspan="6" class="muted">还没有发送记录</td></tr>`}</tbody></table></div></div>`;
+
+  const $ = id => document.getElementById(id);
+  const chBox = $("channels");
+  $("ch-add").addEventListener("click", () => chBox.insertAdjacentHTML("beforeend", channelRowHtml({ enabled: true })));
+  chBox.addEventListener("click", async ev => {
+    const row = ev.target.closest(".ch-row"); if (!row) return;
+    if (ev.target.closest("[data-chdel]")) { row.remove(); toast("已移除,点「保存全部设置」后生效"); return; }
+    if (ev.target.closest("[data-chtest]")) {
+      const wh = row.querySelector('[data-f="webhook"]').value.trim();
+      if (!row.dataset.id || wh) { toast("请先点「保存全部设置」,再测试这个渠道", "err"); return; }
+      const btn = ev.target.closest("button"); btn.disabled = true;
+      try { await api("/api/notify/test", { method: "POST", json: { channel_id: row.dataset.id } }); toast("测试消息已发送", "ok"); loadLog(); }
+      catch (e) { toast(e.message, "err"); loadLog(); } finally { btn.disabled = false; }
+    }
+  });
+
+  const collect = () => {
+    const secs = {}; document.querySelectorAll("[data-sec]").forEach(el => { const [k, f] = el.dataset.sec.split("."); (secs[k] = secs[k] || {})[f] = el.checked; });
+    return {
+      enabled: $("n-enabled").checked,
+      quiet: { on: $("q-on").checked, start: $("q-start").value, end: $("q-end").value, us_override: $("q-us").checked },
+      channels: [...chBox.querySelectorAll(".ch-row")].map(row => ({
+        id: row.dataset.id || "", name: row.querySelector('[data-f="name"]').value.trim(), type: row.querySelector('[data-f="type"]').value,
+        webhook: row.querySelector('[data-f="webhook"]').value.trim(), enabled: row.querySelector('[data-f="enabled"]').checked })),
+      rules: {
+        tier: { on: $("r-tier-on").checked },
+        move: { on: $("r-move-on").checked, index_pct: +$("r-move-ip").value, etf_pct: +$("r-move-ep").value, step: +$("r-move-st").value, direction: $("r-move-dir").value },
+        morning: { on: $("r-morning-on").checked, time: $("r-morning-time").value, weekdays_only: $("r-morning-wd").checked, sections: secs.morning },
+        close: { on: $("r-close-on").checked, time: $("r-close-time").value, weekdays_only: $("r-close-wd").checked, sections: secs.close },
+        system: { on: $("r-sys-on").checked, stale_days: +$("r-sys-days").value },
+      },
+    };
+  };
+  $("n-save").addEventListener("click", async ev => {
+    const btn = ev.currentTarget; btn.disabled = true;
+    try { await api("/api/notify/config", { method: "PUT", json: collect() }); toast("已保存", "ok"); await viewNotify(); }
+    catch (e) { toast(e.message, "err"); btn.disabled = false; }
+  });
+
+  document.querySelectorAll("[data-preview]").forEach(b => b.addEventListener("click", async () => {
+    const kind = b.dataset.preview, box = $("pv-" + kind); b.disabled = true;
+    try { const d = await api("/api/notify/preview", { method: "POST", json: { kind } }); box.textContent = d.text || "(当前没有可展示的内容)"; box.classList.remove("hidden"); }
+    catch (e) { toast(e.message, "err"); } finally { b.disabled = false; }
+  }));
+  document.querySelectorAll("[data-sendnow]").forEach(b => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { const d = await api("/api/notify/send-report", { method: "POST", json: { kind: b.dataset.sendnow } }); toast(d.sent ? "已发送" : (d.message || "没有成功发送的渠道"), d.sent ? "ok" : "err"); loadLog(); }
+    catch (e) { toast(e.message, "err"); loadLog(); } finally { b.disabled = false; }
+  }));
+  const logBody = $app.querySelector("table.cards tbody");
+  const loadLog = async () => {   // 只刷新发送记录,不动上面未保存的编辑
+    try { logBody.innerHTML = logRowsHtml(await api("/api/notify/log?limit=30")) || `<tr><td colspan="6" class="muted">还没有发送记录</td></tr>`; } catch (_) { /* 忽略 */ }
+  };
+  logBody.addEventListener("click", async ev => {
+    const b = ev.target.closest("[data-resend]"); if (!b) return;
+    b.disabled = true;
+    try { await api(`/api/notify/log/${b.dataset.resend}/resend`, { method: "POST" }); toast("已重发", "ok"); } catch (e) { toast(e.message, "err"); }
+    loadLog();
+  });
+}
 
 // ---------- 路由 ----------
 async function route() {
@@ -826,6 +954,7 @@ async function route() {
     if (h.startsWith("#/index/")) await viewIndex(decodeURIComponent(h.slice(8)));
     else if (h.startsWith("#/etf/")) await viewEtf(decodeURIComponent(h.slice(6)));
     else if (h === "#/trades") { name = "trades"; await viewTrades(); }
+    else if (h === "#/notify") { name = "notify"; await viewNotify(); }
     else if (h === "#/settings") { name = "settings"; await viewSettings(); }
     else await viewDashboard();
   } catch (e) {

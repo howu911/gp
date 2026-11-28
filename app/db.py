@@ -45,6 +45,17 @@ CREATE TABLE IF NOT EXISTS trades (
     note      TEXT NOT NULL DEFAULT '',
     index_point REAL                -- 成交时的指数点位(手填,可空;空则自动取参考收盘点位)
 );
+CREATE TABLE IF NOT EXISTS notify_log (            -- 通知发送记录(只保留最近 300 条)
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts           TEXT NOT NULL,
+    kind         TEXT NOT NULL,                  -- tier / move / morning / close / system / test
+    title        TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    channel_id   TEXT NOT NULL DEFAULT '',
+    channel_name TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL,                  -- ok / failed / skipped
+    error        TEXT
+);
 CREATE TABLE IF NOT EXISTS settings (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL

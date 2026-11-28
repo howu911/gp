@@ -87,7 +87,7 @@ def etf_detail(conn: sqlite3.Connection, code: str) -> dict | None:
             "index": idx, "trades": [r for r in rows if r["etf_code"] == code]}
 
 
-def quotes(conn: sqlite3.Connection) -> dict:
+def quotes(conn: sqlite3.Connection, include_hidden: bool = False) -> dict:
     """仪表盘用:所有指数/ETF 的当日涨跌(一次批量请求),以及指数的"实时参考回撤"。
 
     参考回撤 = 实时价相对"已入库日线的历史最高收盘"(实时价更高则以实时价为新高)的回撤。
@@ -95,7 +95,8 @@ def quotes(conn: sqlite3.Connection) -> dict:
     行情接口失败时返回 ok=False 和空数据,仪表盘照常显示。
     """
     indices = [dict(r) for r in conn.execute("SELECT * FROM indices ORDER BY sort, id")]
-    etfs = [dict(r) for r in conn.execute("SELECT * FROM etfs WHERE show = 1 ORDER BY code")]
+    etfs = [dict(r) for r in conn.execute(
+        "SELECT * FROM etfs " + ("" if include_hidden else "WHERE show = 1 ") + "ORDER BY code")]
     idx_map = {i["id"]: intraday.index_codes(i["source"], i["symbol"]) for i in indices}
     etf_map = {e["code"]: intraday.etf_codes(e["code"]) for e in etfs}
     codes = [m["quote"] for m in list(idx_map.values()) + list(etf_map.values()) if m]
@@ -124,6 +125,14 @@ def quotes(conn: sqlite3.Connection) -> dict:
         out_idx[i["id"]] = item
     out_etf = {code: q[m["quote"]] for code, m in etf_map.items() if m["quote"] in q}
     return {"ok": True, "stale": stale, "indices": out_idx, "etfs": out_etf}
+
+
+def etf_positions(conn: sqlite3.Connection) -> dict[str, tuple[str, float]]:
+    """当前有持仓的 ETF:{代码: (名称, 持仓份数)},含已隐藏的。日报估算当日盈亏用。"""
+    ctx = load_context(conn)
+    _rows, summary = compute_pnl(conn, ctx)
+    names = {e["code"]: e["name"] for e in ctx["etfs"]}
+    return {code: (names.get(code, code), p["qty"]) for code, p in summary["by_etf"].items() if p["qty"] > 1e-9}
 
 
 def intraday_detail(conn: sqlite3.Connection, kind: str, key: str) -> dict | None:

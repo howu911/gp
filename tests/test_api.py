@@ -254,12 +254,20 @@ def test_refresh_failure_keeps_cache(client, monkeypatch):
     assert len(d["dates"]) == 4                                    # 缓存还在
 
 
+def enable_notify(client):
+    """用新的通知配置接口添加一个渠道并开启(关闭系统告警,避免测试数据过旧触发"数据停更")。"""
+    r = client.put("/api/notify/config", json={
+        "enabled": True, "channels": [{"name": "t", "type": "generic", "webhook": "http://x.test/h", "enabled": True}],
+        "rules": {"system": {"on": False}}})
+    assert r.status_code == 200, r.text
+
+
 def test_notify_disabled_records_state_without_sending(client, monkeypatch):
     sent = []
     monkeypatch.setattr(notify, "send", lambda cfg, text: sent.append(text))
     client.post("/api/refresh")                          # 通知默认关闭
     assert sent == []
-    client.put("/api/settings", json={"notify": {"enabled": True, "type": "generic", "webhook": "http://x.test/h"}})
+    enable_notify(client)
     r = client.post("/api/refresh").json()                # 开启后档位没变化,不会补发
     assert sent == [] and r["messages"] == []
 
@@ -269,7 +277,7 @@ def test_notify_only_on_new_deeper_tier(client, monkeypatch):
     sender = lambda cfg, text: sent.append(text)  # noqa: E731
     monkeypatch.setattr(notify, "send", sender)
     client.put("/api/settings", json={"tiers": [{"drawdown": -10, "add_pct": 10}, {"drawdown": -20, "add_pct": 30}]})
-    client.put("/api/settings", json={"notify": {"enabled": True, "type": "generic", "webhook": "http://x.test/h"}})
+    enable_notify(client)
     client.post("/api/refresh")                           # 最新回撤恰为 -10%,触发 -10 档,每个指数各通知一次
     assert len(sent) == N_INDICES and "加仓提醒" in sent[0]
     with db.session() as conn:

@@ -153,3 +153,19 @@ label.chk input { width: auto; min-height: 0; margin: 0; }
   table.cards tr.open::after { content: "收起 ▴"; }
   table.cards tr:not(:has(td.more))::after { display: none; }   /* 没有可展开字段的卡片(如操作记录)不显示提示 */
 }
+
+/* 通知页 */
+.tag.ok { background: #e3f4e8; color: var(--down); } .tag.fail { background: #fde8e7; color: var(--up); } .tag.skip { background: #eef0f3; color: var(--muted); }
+.inl { display: inline-flex; align-items: center; gap: 6px; } .inl.strong { font-weight: 600; font-size: 15px; }
+input.ni { width: 70px; }
+.ch-row { display: grid; grid-template-columns: 1.2fr 1.1fr 2.6fr auto auto; gap: 8px 10px; align-items: end; padding: 8px 0; border-bottom: 1px dashed var(--line); }
+.ch-row .ch-on { align-items: center; } .ch-btns { white-space: nowrap; }
+pre.preview, pre.logtext { white-space: pre-wrap; word-break: break-all; background: #f6f7f9; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font: 13px/1.6 inherit; margin: 6px 0 0; }
+pre.preview.hidden { display: none; }
+details summary { cursor: pointer; }
+@media (max-width: 720px) {
+  .ch-row { grid-template-columns: 1fr 1fr; }
+  .ch-row .ch-url { grid-column: 1 / -1; } .ch-row .ch-btns { grid-column: 1 / -1; }
+  .ch-row .ch-on { flex-direction: row; justify-content: flex-start; }
+  table.cards td.left details { display: block; }
+}
