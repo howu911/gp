@@ -155,7 +155,7 @@ async function viewIndex(id) {
   <div class="panel"><div class="toolbar">
     <button class="btn sm" data-range="1">近 1 年</button><button class="btn sm" data-range="3">近 3 年</button>
     <button class="btn sm" data-range="5">近 5 年</button><button class="btn sm" data-range="0">全部</button>
-    <span class="muted small">图中圆点为你的买入点(按买入日指数点位);下方虚线为回撤档位。数据起点 ${esc(a.history_start)}</span></div>
+    <span class="muted small">图中圆点为你的买入点(按买入日指数点位);下方虚线为回撤档位。手机上可单指左右拖动、双指缩放。数据起点 ${esc(a.history_start)}</span></div>
     <div id="chart" class="chart"></div></div>`;
   html += `<h2>持仓与盈亏</h2>` + positionTable(d.etfs);
   html += `<h2>关联 ETF 的交易记录</h2>` + tradeTable(d.trades, { readonly: true });
@@ -184,7 +184,8 @@ function drawChart(d) {
   const tierLines = d.tiers.map(t => ({ yAxis: t.drawdown, name: t.drawdown + "%",
     label: { formatter: `${t.drawdown}% 加${t.add_pct}%`, position: "insideEndTop" } }));
   const n = d.dates.length;
-  const startIdx = Math.max(0, n - 252 * 5);
+  const mobile = window.matchMedia("(max-width: 720px)").matches;
+  const startIdx = Math.max(0, n - 252 * (mobile ? 3 : 5));   // 手机默认显示近 3 年,点位更清楚
   chart.setOption({
     animation: false,
     axisPointer: { link: [{ xAxisIndex: "all" }] },
@@ -196,13 +197,16 @@ function drawChart(d) {
         return `${it[0].axisValue}<br>` + it.map(p => `${p.seriesName}: ${p.seriesName === "回撤" ? pct(p.value) : num(p.value)}`).join("<br>") +
           (marks.length ? "<hr>" + marks.join("<hr>") : "");
       } },
-    grid: [{ left: 64, right: 24, top: 20, height: "48%" }, { left: 64, right: 24, top: "68%", height: "20%" }],
+    grid: mobile ? [{ left: 48, right: 10, top: 12, height: "52%" }, { left: 48, right: 10, top: "68%", height: "22%" }]
+                 : [{ left: 64, right: 24, top: 20, height: "48%" }, { left: 64, right: 24, top: "68%", height: "20%" }],
+    textStyle: { fontSize: mobile ? 11 : 12 },
     xAxis: [{ type: "category", data: d.dates, gridIndex: 0, axisLabel: { show: false }, boundaryGap: false },
             { type: "category", data: d.dates, gridIndex: 1, boundaryGap: false }],
-    yAxis: [{ type: "log", gridIndex: 0, scale: true, name: "点位(对数)", splitLine: { lineStyle: { color: "#eef0f3" } } },
+    yAxis: [{ type: "log", gridIndex: 0, scale: true, name: mobile ? "" : "点位(对数)", splitLine: { lineStyle: { color: "#eef0f3" } } },
             { type: "value", gridIndex: 1, max: 0, axisLabel: { formatter: "{value}%" }, splitLine: { lineStyle: { color: "#eef0f3" } } }],
-    dataZoom: [{ type: "inside", xAxisIndex: [0, 1], startValue: startIdx, endValue: n - 1 },
-               { type: "slider", xAxisIndex: [0, 1], bottom: 6, height: 18, startValue: startIdx, endValue: n - 1 }],
+    // 手机上不要底部滑块(占地方、难点中),靠单指横向拖动 + 双指缩放 + 上方时间范围按钮
+    dataZoom: [{ type: "inside", xAxisIndex: [0, 1], startValue: startIdx, endValue: n - 1 }].concat(
+      mobile ? [] : [{ type: "slider", xAxisIndex: [0, 1], bottom: 6, height: 18, startValue: startIdx, endValue: n - 1 }]),
     series: [
       { name: "指数", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.closes, showSymbol: false, lineStyle: { width: 1.5, color: "#2f6fed" } },
       { name: "买入点", type: "scatter", xAxisIndex: 0, yAxisIndex: 0, data: priceMarks, symbolSize: 11, itemStyle: { color: "#d93025", borderColor: "#fff", borderWidth: 1.5 }, z: 5 },
@@ -218,15 +222,24 @@ function drawChart(d) {
 function positionTable(etfs) {
   const rows = etfs.filter(e => e.position && e.position.buy_count);
   if (!rows.length) return `<div class="panel empty">还没有关联 ETF 的买入记录。</div>`;
-  let h = `<div class="panel scroll"><table><thead><tr><th class="left">ETF</th><th>现价</th><th>持仓</th><th>成本</th><th>平均成本价</th><th>市值</th>
+  // 手机上每行变成卡片:class="head" 为卡片标题,class="more" 的字段点击卡片后才展开
+  let h = `<div class="panel scroll cardwrap"><table class="cards"><thead><tr><th class="left">ETF</th><th>现价</th><th>持仓</th><th>成本</th><th>平均成本价</th><th>市值</th>
     <th>ETF 浮盈</th><th>指数口径浮盈</th><th>偏差</th><th>较上次买入(ETF/指数)</th><th>较平均成本</th><th>已实现 ETF/指数</th></tr></thead><tbody>`;
   for (const e of rows) {
     const p = e.position;
-    h += `<tr><td class="left">${esc(e.name)} <span class="muted">${esc(e.code)}</span></td><td>${num(e.latest_price, 3)}</td>
-      <td>${num(p.qty, 0)}</td><td>${num(p.cost)}</td><td>${num(p.avg_cost, 3)}</td><td>${num(p.market_value)}</td>
-      <td>${pnlHtml(p.float_pnl, p.float_pnl_pct)}</td><td>${pnlHtml(p.index_pnl, p.index_pnl_pct)}</td><td>${pnlHtml(p.deviation)}</td>
-      <td>${pct(p.vs_last_buy_pct)} / ${pct(p.index_vs_last_buy_pct)}</td><td>${pct(p.vs_avg_cost_pct)}</td>
-      <td>${pnlHtml(p.realized_etf)} / ${pnlHtml(p.realized_index)}</td></tr>`;
+    // 列顺序与表头一致(桌面端不变);手机端靠 class 重新排布
+    h += `<tr><td class="left c-etf">${esc(e.name)} <span class="muted">${esc(e.code)}</span></td>
+      <td data-label="现价">${num(e.latest_price, 3)}</td>
+      <td data-label="持仓(份)">${num(p.qty, 0)}</td>
+      <td data-label="成本" class="more">${num(p.cost)}</td>
+      <td data-label="平均成本价" class="more">${num(p.avg_cost, 3)}</td>
+      <td data-label="市值" class="more">${num(p.market_value)}</td>
+      <td data-label="ETF 浮盈" class="full">${pnlHtml(p.float_pnl, p.float_pnl_pct)}</td>
+      <td data-label="指数口径浮盈" class="full">${pnlHtml(p.index_pnl, p.index_pnl_pct)}</td>
+      <td data-label="偏差" class="full">${pnlHtml(p.deviation)}</td>
+      <td data-label="较上次买入 ETF/指数" class="more full">${pct(p.vs_last_buy_pct)} / ${pct(p.index_vs_last_buy_pct)}</td>
+      <td data-label="较平均成本" class="more">${pct(p.vs_avg_cost_pct)}</td>
+      <td data-label="已实现 ETF/指数" class="more full">${pnlHtml(p.realized_etf)} / ${pnlHtml(p.realized_index)}</td></tr>`;
   }
   return h + `</tbody></table></div>`;
 }
@@ -239,20 +252,29 @@ const srcTag = t => t.index_point_src === "manual" ? ' <small class="muted">手�
 function tradeTable(trades, { readonly = false } = {}) {
   if (!trades.length) return `<div class="panel empty">暂无交易记录。</div>`;
   const sorted = [...trades].sort((a, b) => (b.date + String(b.id).padStart(9, "0")).localeCompare(a.date + String(a.id).padStart(9, "0")));
-  let h = `<div class="panel scroll"><table><thead><tr><th class="left">日期</th><th class="left">ETF</th><th>方向</th><th>价格</th><th>数量</th><th>手续费</th><th>剩余</th>
+  // 手机上每行变成卡片:标题=ETF+日期+方向,常用字段直接显示,其余(class="more")点击展开
+  let h = `<div class="panel scroll cardwrap"><table class="cards"><thead><tr><th class="left">日期</th><th class="left">ETF</th><th>方向</th><th>价格</th><th>数量</th><th>手续费</th><th>剩余</th>
     <th>ETF 浮盈</th><th>指数点位(买入日→现在)</th><th>指数口径浮盈</th><th>偏差</th><th>买入时指数回撤</th><th>已实现 ETF/指数</th><th class="left">备注</th>${readonly ? "" : "<th>操作</th>"}</tr></thead><tbody>`;
   for (const t of sorted) {
     const buy = t.side === "buy";
-    h += `<tr><td class="left">${esc(t.date)}</td><td class="left">${esc(t.etf_name || "")} <span class="muted">${esc(t.etf_code)}</span>${t.index_name ? `<div class="muted small">→ ${esc(t.index_name)}</div>` : ""}</td>
-      <td><span class="tag ${t.side}">${buy ? "买入" : "卖出"}</span></td><td>${num(t.price, 3)}</td><td>${num(t.qty, 0)}</td><td>${num(t.fee)}</td>
-      <td>${buy ? num(t.rem_qty, 0) : "—"}</td>
-      <td>${buy ? pnlHtml(t.float_pnl, t.float_pnl_pct) : "—"}</td>
-      <td>${buy ? `${num(t.index_buy_close)}${srcTag(t)} → ${num(t.index_now_close)} <small class="${cls(t.index_ret_pct)}">(${pct(t.index_ret_pct)})</small>` : (isNum(t.index_buy_close) ? `卖出点位 ${num(t.index_buy_close)}${srcTag(t)}` : "—")}</td>
-      <td>${buy ? pnlHtml(t.index_pnl) : "—"}</td><td>${buy ? pnlHtml(t.deviation) : "—"}</td>
-      <td>${isNum(t.dd_at_buy) ? pct(t.dd_at_buy) : "—"}</td>
-      <td>${(t.realized_etf || t.realized_index) ? `${pnlHtml(t.realized_etf)} / ${pnlHtml(t.realized_index)}` : "—"}</td>
-      <td class="left">${esc(t.note)}</td>
-      ${readonly ? "" : `<td><button class="btn sm" data-edit="${t.id}">编辑</button> <button class="btn sm danger" data-del="${t.id}">删除</button></td>`}</tr>`;
+    // 列顺序与表头一致(桌面端不变);手机端靠 class 重新排布。na=该行没有此项(卖出行),手机上隐藏
+    const na = buy ? "" : " na";
+    const hasRealized = t.realized_etf || t.realized_index;
+    h += `<tr><td class="left c-date">${esc(t.date)}</td>
+      <td class="left c-etf">${esc(t.etf_name || "")} <span class="muted">${esc(t.etf_code)}</span>${t.index_name ? `<div class="muted small">→ ${esc(t.index_name)}</div>` : ""}</td>
+      <td class="c-side"><span class="tag ${t.side}">${buy ? "买入" : "卖出"}</span></td>
+      <td data-label="成交价">${num(t.price, 3)}</td>
+      <td data-label="数量(份)">${num(t.qty, 0)}</td>
+      <td data-label="手续费" class="more">${num(t.fee)}</td>
+      <td data-label="剩余(份)" class="more${na}">${buy ? num(t.rem_qty, 0) : "—"}</td>
+      <td data-label="ETF 浮盈" class="full${na}">${buy ? pnlHtml(t.float_pnl, t.float_pnl_pct) : "—"}</td>
+      <td data-label="指数点位" class="more full">${buy ? `${num(t.index_buy_close)}${srcTag(t)} → ${num(t.index_now_close)} <small class="${cls(t.index_ret_pct)}">(${pct(t.index_ret_pct)})</small>` : (isNum(t.index_buy_close) ? `卖出点位 ${num(t.index_buy_close)}${srcTag(t)}` : "—")}</td>
+      <td data-label="指数口径浮盈" class="full${na}">${buy ? pnlHtml(t.index_pnl) : "—"}</td>
+      <td data-label="偏差(ETF-指数)" class="full${na}">${buy ? pnlHtml(t.deviation) : "—"}</td>
+      <td data-label="买入时指数回撤" class="more${isNum(t.dd_at_buy) ? "" : " na"}">${isNum(t.dd_at_buy) ? pct(t.dd_at_buy) : "—"}</td>
+      <td data-label="已实现 ETF/指数" class="more full${hasRealized ? "" : " na"}">${hasRealized ? `${pnlHtml(t.realized_etf)} / ${pnlHtml(t.realized_index)}` : "—"}</td>
+      <td data-label="备注" class="left more full${t.note ? "" : " na"}">${esc(t.note)}</td>
+      ${readonly ? "" : `<td class="actions"><button class="btn sm" data-edit="${t.id}">编辑</button> <button class="btn sm danger" data-del="${t.id}">删除</button></td>`}</tr>`;
   }
   return h + `</tbody></table></div>`;
 }
@@ -278,11 +300,11 @@ function logPanel(log, bk) {
     <div class="muted small" style="margin-bottom:8px">每次新增、修改、删除交易都会完整记录在这里(只增,不能删改)。误删的交易可点「恢复」,会沿用原来的内容。
       数据库每天 03:00 和每次启动时自动备份,共保留最近 ${bk.keep} 份${latest ? `,最近一份 ${esc(latest.time)}` : ""}(目录 ${esc(bk.dir)})。</div>`;
   if (!log.length) return h + `<div class="empty" style="padding:16px">暂无操作记录。</div></div>`;
-  h += `<table><thead><tr><th class="left">时间</th><th class="left">操作</th><th class="left">ETF</th><th class="left">内容</th><th>操作</th></tr></thead><tbody>`;
+  h += `<table class="cards"><thead><tr><th class="left">时间</th><th class="left">操作</th><th class="left">ETF</th><th class="left">内容</th><th>操作</th></tr></thead><tbody>`;
   for (const e of log) {
-    h += `<tr><td class="left">${esc(e.ts)}</td><td class="left"><span class="tag ${e.action === "delete" ? "sell" : "buy"}">${actName[e.action]}</span> <span class="muted small">#${e.trade_id}</span></td>
-      <td class="left">${esc(e.etf_name)} <span class="muted">${esc(e.etf_code)}</span></td><td class="left" style="white-space:normal">${brief(e)}</td>
-      <td>${e.restorable ? `<button class="btn sm primary" data-restore="${e.trade_id}">恢复</button>` : ""}</td></tr>`;
+    h += `<tr class="open"><td class="left c-date">${esc(e.ts)}</td><td class="left c-side"><span class="tag ${e.action === "delete" ? "sell" : "buy"}">${actName[e.action]}</span> <span class="muted small">#${e.trade_id}</span></td>
+      <td class="left c-etf">${esc(e.etf_name)} <span class="muted">${esc(e.etf_code)}</span></td><td class="left full" style="white-space:normal">${brief(e)}</td>
+      <td class="actions${e.restorable ? "" : " na"}">${e.restorable ? `<button class="btn sm primary" data-restore="${e.trade_id}">恢复</button>` : ""}</td></tr>`;
   }
   return h + `</tbody></table></div>`;
 }
@@ -577,6 +599,13 @@ async function viewSettings() {
     catch (e) { toast(e.message, "err"); }
   });
 }
+
+// 手机上表格是卡片列表:点击卡片展开/收起详情(点按钮、链接、输入框时不触发)
+document.addEventListener("click", ev => {
+  if (ev.target.closest("button, a, input, select, label")) return;
+  const tr = ev.target.closest("table.cards tr");
+  if (tr && tr.parentElement.tagName === "TBODY") tr.classList.toggle("open");
+});
 
 // ---------- 路由 ----------
 async function route() {
