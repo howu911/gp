@@ -174,3 +174,5 @@ details summary { cursor: pointer; }
 .tag.val-low { background: #e6f0fb; color: #1f6fb2; } .tag.val-mid { background: #eef0f3; color: var(--muted); } .tag.val-high { background: #fff1dd; color: #b26a00; }
 .val-row { margin-top: 6px; font-size: 13px; }
 #pcurve { height: 360px; }
+
+.tp-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 0; }

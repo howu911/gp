@@ -861,9 +861,11 @@ document.addEventListener("click", ev => {
 });
 
 // ---------- 通知页 ----------
-const NOTIFY_KINDS = { tier: "加仓档位", move: "分时异动", morning: "早报", close: "日报", system: "系统告警", test: "测试" };
+const NOTIFY_KINDS = { tier: "加仓档位", move: "分时异动", morning: "早报", close: "日报", system: "系统告警", takeprofit: "止盈提醒", valuation: "估值提醒", test: "测试" };
 const NOTIFY_STATUS = { ok: ["成功", "ok"], failed: ["失败", "fail"], skipped: ["未发送", "skip"] };
 const CHANNEL_TYPES = [["wecom", "企业微信机器人"], ["feishu", "飞书机器人"], ["generic", "通用 JSON POST"]];
+
+const tpRowHtml = (st = { pct: "", sell_pct: "" }) => `<div class="tp-row">收益率达到 +<input type="number" data-tp="pct" min="1" step="1" value="${esc(st.pct)}" class="ni"> % 时,累计卖出 <input type="number" data-tp="sell" min="1" max="100" step="1" value="${esc(st.sell_pct)}" class="ni"> % <button class="btn sm danger" type="button" data-tpdel>删除</button></div>`;
 
 function channelRowHtml(c = {}) {
   const id = c.id || "";
@@ -936,6 +938,16 @@ async function viewNotify() {
   ${report("close", "收盘日报", "收盘后发一份:今日涨跌、当日持仓盈亏估算、回撤与档位、持仓。非交易日自动跳过。",
     [sec("close", "moves", "今日涨跌"), sec("close", "day_pnl", "当日盈亏"), sec("close", "drawdown", "回撤与档位"), sec("close", "holdings", "持仓")].join(""))}
 
+  <div class="panel rule"><div class="rule-h"><label class="inl strong">${chk("r-tp-on", r.takeprofit.on)}止盈提醒(按收益率阶梯)</label></div>
+    <div class="muted small">每只 ETF 的持仓收益率(ETF 口径,相对当前持仓成本)到达阶梯时提醒一次,并算出按计划还该卖多少份。「卖出」是占<b>累计买入份数</b>的比例,各档累加,没卖完的是底仓;你已经卖够了就不再提醒。收益率回落到该档以下 5 个点后,再次到达会重新提醒。每次刷新行情后检查。</div>
+    <div id="tp-steps" style="margin-top:8px">${r.takeprofit.steps.map(tpRowHtml).join("")}</div>
+    <div class="toolbar"><button class="btn sm" type="button" id="tp-add">+ 添加一档</button><span class="muted small" id="tp-rest"></span></div></div>
+
+  <div class="panel rule"><div class="rule-h"><label class="inl strong">${chk("r-vx-on", r.valuation.on)}估值偏高提醒</label></div>
+    <div class="muted small">指数 PE 历史百分位(蛋卷基金口径)超过提醒线时提醒一次:第一条线提示“停止新增、可开始减仓”,更高的线提示“再减一批”。回落 5 个百分点以上后,再次超过会重新提醒。</div>
+    <div class="toolbar" style="margin-top:8px"><label class="inl">提醒线(百分位,逗号分隔) <input type="text" id="vx-levels" value="${esc(r.valuation.levels.join(", "))}" style="width:130px"></label>
+      <label class="inl">${chk("vx-held", r.valuation.held_only)}只提醒我持有 ETF 的指数</label></div></div>
+
   <div class="panel rule"><div class="rule-h"><label class="inl strong">${chk("r-sys-on", r.system.on)}系统告警</label></div>
     <div class="muted small">行情刷新失败,或某个指数数据超过 N 天没有更新时提醒(每种问题每天最多一条)。</div>
     <div class="toolbar" style="margin-top:8px"><label class="inl">停更超过 <input type="number" id="r-sys-days" min="1" max="60" step="1" value="${r.system.stale_days}" class="ni"> 天</label></div></div>
@@ -962,6 +974,16 @@ async function viewNotify() {
     }
   });
 
+  const tpBox = $("tp-steps");
+  const tpRest = () => {
+    const sum = [...tpBox.querySelectorAll('[data-tp="sell"]')].reduce((a, el) => a + (+el.value || 0), 0);
+    $("tp-rest").textContent = `合计卖出 ${sum}%,剩余底仓 ${Math.max(0, 100 - sum)}%${sum > 100 ? "(超过 100%,无法保存)" : ""}`;
+  };
+  tpRest();
+  tpBox.addEventListener("input", tpRest);
+  tpBox.addEventListener("click", ev => { const b = ev.target.closest("[data-tpdel]"); if (b) { b.closest(".tp-row").remove(); tpRest(); } });
+  $("tp-add").addEventListener("click", () => { tpBox.insertAdjacentHTML("beforeend", tpRowHtml()); tpRest(); });
+
   const collect = () => {
     const secs = {}; document.querySelectorAll("[data-sec]").forEach(el => { const [k, f] = el.dataset.sec.split("."); (secs[k] = secs[k] || {})[f] = el.checked; });
     return {
@@ -977,6 +999,8 @@ async function viewNotify() {
         close: { on: $("r-close-on").checked, time: $("r-close-time").value, weekdays_only: $("r-close-wd").checked, sections: secs.close },
         system: { on: $("r-sys-on").checked, stale_days: +$("r-sys-days").value },
         backup: { on: $("r-bk-on").checked },
+        takeprofit: { on: $("r-tp-on").checked, steps: [...tpBox.querySelectorAll(".tp-row")].map(row => ({ pct: row.querySelector('[data-tp="pct"]').value, sell_pct: row.querySelector('[data-tp="sell"]').value })) },
+        valuation: { on: $("r-vx-on").checked, levels: $("vx-levels").value.split(/[,\uFF0C\s]+/).filter(Boolean), held_only: $("vx-held").checked },
       },
     };
   };

@@ -40,6 +40,11 @@ DEFAULTS: dict = {
                   "sections": {"moves": True, "day_pnl": True, "drawdown": True, "holdings": True}},
         "system": {"on": True, "stale_days": 7},       # 行情刷新失败 / 数据停更
         "backup": {"on": True},                        # 数据库自动备份失败
+        # 止盈:ETF 持仓收益率到达阶梯时提醒;sell_pct = 该阶梯卖出量占「累计买入份数」的百分比(各阶梯累加,剩余是底仓)
+        "takeprofit": {"on": True, "steps": [{"pct": 15.0, "sell_pct": 20.0}, {"pct": 30.0, "sell_pct": 30.0},
+                                             {"pct": 50.0, "sell_pct": 30.0}]},
+        # 估值偏高:指数 PE 历史百分位超过这些线时提醒(默认只提醒你持有 ETF 的指数)
+        "valuation": {"on": True, "levels": [70.0, 85.0], "held_only": True},
     },
 }
 
@@ -179,6 +184,25 @@ def normalize_config(body: dict, old: dict) -> dict:
                               "stale_days": int(_num(sy.get("stale_days", o["system"]["stale_days"]), "停更天数", 1, 60))}
     bk = r.get("backup") or {}
     cfg["rules"]["backup"] = {"on": bool(bk.get("on", o["backup"]["on"]))}
+    tp = r.get("takeprofit") or {}
+    steps = []
+    for i, st in enumerate(tp.get("steps", o["takeprofit"]["steps"]), 1):
+        steps.append({"pct": _num((st or {}).get("pct"), f"止盈第 {i} 档收益率", 1, 1000),
+                      "sell_pct": _num((st or {}).get("sell_pct"), f"止盈第 {i} 档卖出比例", 1, 100)})
+    steps.sort(key=lambda x: x["pct"])
+    if not 1 <= len(steps) <= 8:
+        raise ValueError("止盈阶梯应有 1~8 档")
+    if len({x["pct"] for x in steps}) != len(steps):
+        raise ValueError("止盈阶梯的收益率不能重复")
+    if sum(x["sell_pct"] for x in steps) > 100 + 1e-9:
+        raise ValueError("止盈各档卖出比例合计不能超过 100%(剩余部分作为底仓)")
+    cfg["rules"]["takeprofit"] = {"on": bool(tp.get("on", o["takeprofit"]["on"])), "steps": steps}
+    vl = r.get("valuation") or {}
+    levels = sorted({_num(x, "估值提醒线", 1, 99) for x in vl.get("levels", o["valuation"]["levels"])})
+    if not 1 <= len(levels) <= 5:
+        raise ValueError("估值提醒线应有 1~5 条(1~99 之间的百分位)")
+    cfg["rules"]["valuation"] = {"on": bool(vl.get("on", o["valuation"]["on"])), "levels": levels,
+                                 "held_only": bool(vl.get("held_only", o["valuation"]["held_only"]))}
     return cfg
 
 

@@ -13,7 +13,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import alerts, backup, db, intraday, market, notify, reports, service, valuation
+from . import alerts, backup, db, exits, intraday, market, notify, reports, service, valuation
 from .ledger import OversellError
 
 log = logging.getLogger("gp")
@@ -35,6 +35,7 @@ def run_refresh(only: str | None = None) -> dict:
             except Exception:  # noqa: BLE001 - 告警本身出错不能影响刷新结果
                 log.exception("系统告警检查失败")
             val = valuation.refresh(conn)                            # 指数估值(失败只记日志,不算行情故障)
+            messages += exits.check_all(conn)                        # 止盈阶梯 / 估值偏高提醒
             db.set_setting(conn, "last_refresh", {
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "results": results,
@@ -60,6 +61,7 @@ def _job_valuation() -> None:
     try:
         with db.session() as conn:
             valuation.refresh(conn)
+            exits.check_valuation(conn)
     except Exception:  # noqa: BLE001
         log.exception("估值刷新失败")
 
