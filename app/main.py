@@ -46,8 +46,13 @@ def run_refresh(only: str | None = None) -> dict:
 def _safe_backup(min_interval: float = 0) -> None:
     try:
         backup.make_backup(min_interval)
-    except Exception:  # noqa: BLE001 - 备份失败不能影响服务
+    except Exception as e:  # noqa: BLE001 - 备份失败不能影响服务
         log.exception("数据库备份失败")
+        try:
+            with db.session() as conn:
+                notify.notify_backup_failure(conn, f"{type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001 - 连通知都失败(比如数据库本身坏了)只能留日志
+            log.exception("备份失败通知也未能发出")
 
 
 def _job_move_alerts() -> None:

@@ -39,6 +39,7 @@ DEFAULTS: dict = {
         "close": {"on": True, "time": "16:40", "weekdays_only": True,
                   "sections": {"moves": True, "day_pnl": True, "drawdown": True, "holdings": True}},
         "system": {"on": True, "stale_days": 7},       # 行情刷新失败 / 数据停更
+        "backup": {"on": True},                        # 数据库自动备份失败
     },
 }
 
@@ -176,6 +177,8 @@ def normalize_config(body: dict, old: dict) -> dict:
     sy = r.get("system") or {}
     cfg["rules"]["system"] = {"on": bool(sy.get("on", o["system"]["on"])),
                               "stale_days": int(_num(sy.get("stale_days", o["system"]["stale_days"]), "停更天数", 1, 60))}
+    bk = r.get("backup") or {}
+    cfg["rules"]["backup"] = {"on": bool(bk.get("on", o["backup"]["on"]))}
     return cfg
 
 
@@ -329,3 +332,16 @@ def check_system(conn: sqlite3.Connection, results: list[dict], sender=None, tod
     for m in msgs:
         deliver(conn, "system", m.split("】")[0].lstrip("【"), m, quiet_override=True, sender=sender)
     return msgs
+
+
+def notify_backup_failure(conn: sqlite3.Connection, error: str, sender=None, today: str | None = None) -> bool:
+    """数据库备份失败时提醒(每天最多一条,不受免打扰限制)。返回是否真的发出了消息。"""
+    if not get_config(conn)["rules"]["backup"]["on"]:
+        return False
+    today = today or datetime.now(BJT).strftime("%Y-%m-%d")
+    if not _once_today(conn, "backup_fail", today):
+        return False
+    text = (f"【备份失败】数据库自动备份失败:{str(error)[:150]}\n"
+            "请检查磁盘空间和 data/backups 目录权限;在此之前数据没有新的备份。")
+    res = deliver(conn, "system", "备份失败", text, quiet_override=True, sender=sender)
+    return bool(res["sent"])

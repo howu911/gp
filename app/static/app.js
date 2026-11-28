@@ -879,6 +879,9 @@ async function viewNotify() {
     <div class="muted small">行情刷新失败,或某个指数数据超过 N 天没有更新时提醒(每种问题每天最多一条)。</div>
     <div class="toolbar" style="margin-top:8px"><label class="inl">停更超过 <input type="number" id="r-sys-days" min="1" max="60" step="1" value="${r.system.stale_days}" class="ni"> 天</label></div></div>
 
+  <div class="panel rule"><div class="rule-h"><label class="inl strong">${chk("r-bk-on", r.backup.on)}备份失败提醒</label></div>
+    <div class="muted small">数据库每天凌晨 3 点和服务启动时自动备份;备份失败(如磁盘满、权限问题)时提醒,每天最多一条。</div></div>
+
   <div class="panel cardwrap"><h2 style="margin-top:0">最近发送记录</h2>
     <div class="scroll"><table class="cards"><thead><tr><th class="left">时间</th><th class="left">类型</th><th class="left">渠道</th><th>状态</th><th class="left">内容</th><th></th></tr></thead>
     <tbody>${logRowsHtml(logs) || `<tr><td colspan="6" class="muted">还没有发送记录</td></tr>`}</tbody></table></div></div>`;
@@ -912,6 +915,7 @@ async function viewNotify() {
         morning: { on: $("r-morning-on").checked, time: $("r-morning-time").value, weekdays_only: $("r-morning-wd").checked, sections: secs.morning },
         close: { on: $("r-close-on").checked, time: $("r-close-time").value, weekdays_only: $("r-close-wd").checked, sections: secs.close },
         system: { on: $("r-sys-on").checked, stale_days: +$("r-sys-days").value },
+        backup: { on: $("r-bk-on").checked },
       },
     };
   };

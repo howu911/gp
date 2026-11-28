@@ -266,6 +266,34 @@ def test_system_alerts_once_per_day(client, sent):
         assert notify.check_system(conn, results, today="2026-12-30") == []
 
 
+def test_backup_failure_notice_once_per_day(client, sent):
+    put_cfg(client, rules={"system": {"on": False}})
+    with session() as conn:
+        assert notify.notify_backup_failure(conn, "OSError: No space left on device", today="2026-11-27") is True
+        assert notify.notify_backup_failure(conn, "again", today="2026-11-27") is False      # 同一天不重复
+        assert notify.notify_backup_failure(conn, "next day", today="2026-11-28") is True
+    texts = [t for _, t in sent]
+    assert len(texts) == 2 and "【备份失败】" in texts[0] and "No space left" in texts[0]
+    put_cfg(client, rules={"system": {"on": False}, "backup": {"on": False}})
+    with session() as conn:
+        assert notify.notify_backup_failure(conn, "x", today="2026-12-30") is False           # 单独关闭
+    assert len(sent) == 2
+
+
+def test_safe_backup_failure_triggers_notice(client, sent, monkeypatch):
+    from app import backup, main
+    put_cfg(client, rules={"system": {"on": False}})
+    main._safe_backup()                                                                       # 正常备份:不通知
+    assert not [t for _, t in sent if "备份失败" in t]
+    def boom(min_interval=0):
+        raise OSError("disk full")
+    monkeypatch.setattr(backup, "make_backup", boom)
+    main._safe_backup()                                                                       # 失败不抛异常,但要通知
+    assert [t for _, t in sent if "备份失败" in t and "disk full" in t]
+    cfg = client.get("/api/notify/config").json()
+    assert cfg["rules"]["backup"] == {"on": True}
+
+
 def test_notify_api_test_log_resend(client, monkeypatch):
     assert client.post("/api/notify/test").status_code == 400                    # 没有渠道
     ch = put_cfg(client)["channels"][0]
