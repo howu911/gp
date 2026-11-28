@@ -514,3 +514,54 @@ def test_old_db_gets_log_triggers_after_migration(tmp_path, monkeypatch):
         c.execute("DELETE FROM trades WHERE id = 1")
         acts = [r["action"] for r in c.execute("SELECT action FROM trade_log ORDER BY id")]
     assert acts == ["update", "delete"]
+
+
+# ---------- ETF 显示开关 ----------
+
+def test_etf_show_toggle_hides_from_dashboard_but_keeps_pnl(client):
+    client.post("/api/refresh")
+    client.post("/api/trades", json=trade())                                   # 513100 -> ndx100,有持仓
+    nd = lambda: next(c for c in client.get("/api/dashboard").json()["cards"] if c["index"]["id"] == "ndx100")  # noqa: E731
+    assert {e["code"] for e in nd()["etfs"]} >= {"513100"} and nd()["hidden_etfs"] == 0
+    before = client.get("/api/dashboard").json()["total"]
+
+    assert client.put("/api/etfs/513100", json={"show": False}).status_code == 200
+    card = nd()
+    assert "513100" not in {e["code"] for e in card["etfs"]} and card["hidden_etfs"] >= 1
+    assert client.get("/api/dashboard").json()["total"] == before              # 隐藏不影响持仓与盈亏汇总
+    detail = client.get("/api/indices/ndx100").json()
+    assert next(e for e in detail["etfs"] if e["code"] == "513100")["show"] == 0   # 详情接口仍返回,供管理面板使用
+    assert len(detail["trades"]) == 1                                          # 交易记录不受影响
+
+    # 只改名称不会把隐藏状态改回去;再显示回来
+    client.put("/api/etfs/513100", json={"name": "纳指ETF(改)"})
+    assert "513100" not in {e["code"] for e in nd()["etfs"]}
+    assert client.put("/api/etfs/513100", json={"show": "1"}).status_code == 200
+    assert "513100" in {e["code"] for e in nd()["etfs"]}
+    assert client.put("/api/etfs/000000", json={"show": False}).status_code == 404
+
+
+def test_add_etf_with_show_flag_and_new_etf_defaults_visible(client):
+    client.post("/api/refresh")
+    r = client.post("/api/etfs", json={"code": "159632", "name": "纳斯达克ETF华安", "index_id": "ndx100", "show": False})
+    assert r.status_code == 200
+    assert next(e for e in client.get("/api/etfs").json() if e["code"] == "159632")["show"] == 0
+    client.post("/api/trades", json=trade(etf_code="512880", index_id="csi300"))   # 买入时自动登记的 ETF 默认显示
+    assert next(e for e in client.get("/api/etfs").json() if e["code"] == "512880")["show"] == 1
+
+
+def test_old_db_without_show_column_is_migrated(tmp_path, monkeypatch):
+    import sqlite3
+    path = tmp_path / "old3.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE indices (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, symbol TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE etfs (code TEXT PRIMARY KEY, name TEXT NOT NULL, index_id TEXT NOT NULL REFERENCES indices(id) ON DELETE CASCADE);
+        INSERT INTO indices VALUES('csi300','沪深300','zh_sina','sh000300',0);
+        INSERT INTO etfs VALUES('510300','沪深300ETF','csi300');
+    """)
+    con.commit(); con.close()
+    monkeypatch.setenv("GP_DB", str(path))
+    db.init_db()
+    with db.session() as c:
+        assert c.execute("SELECT show FROM etfs WHERE code='510300'").fetchone()["show"] == 1   # 旧数据默认显示

@@ -54,13 +54,16 @@ def dashboard(conn: sqlite3.Connection) -> dict:
     cards = []
     for idx in ctx["indices"]:
         a = analyze(ctx["series"][idx["id"]], ctx["tiers"])
-        etfs = []
+        etfs, hidden = [], 0
         for e in ctx["etfs"]:
             if e["index_id"] != idx["id"]:
                 continue
+            if not e.get("show", 1):      # 隐藏的 ETF 不在卡片上展示,但仍计入持仓与盈亏汇总
+                hidden += 1
+                continue
             etfs.append({**e, "latest_price": ctx["etf_latest"].get(e["code"]),
                          "position": summary["by_etf"].get(e["code"])})
-        cards.append({"index": idx, "analysis": a, "etfs": etfs,
+        cards.append({"index": idx, "analysis": a, "etfs": etfs, "hidden_etfs": hidden,
                       "position": summary["by_index"].get(idx["id"])})
     # 回撤从深到浅;没有数据的排在最后
     cards.sort(key=lambda c: c["analysis"]["drawdown"] if c["analysis"] else 1e9)
@@ -75,7 +78,7 @@ def quotes(conn: sqlite3.Connection) -> dict:
     行情接口失败时返回 ok=False 和空数据,仪表盘照常显示。
     """
     indices = [dict(r) for r in conn.execute("SELECT * FROM indices ORDER BY sort, id")]
-    etfs = [dict(r) for r in conn.execute("SELECT * FROM etfs ORDER BY code")]
+    etfs = [dict(r) for r in conn.execute("SELECT * FROM etfs WHERE show = 1 ORDER BY code")]
     idx_map = {i["id"]: intraday.index_codes(i["source"], i["symbol"]) for i in indices}
     etf_map = {e["code"]: intraday.etf_codes(e["code"]) for e in etfs}
     codes = [m["quote"] for m in list(idx_map.values()) + list(etf_map.values()) if m]

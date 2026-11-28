@@ -70,6 +70,10 @@ input:focus, select:focus { outline: 2px solid rgba(47,111,237,.25); border-colo
 .crumb { margin-bottom: 8px; }
 .inline-edit input { width: 90px; }
 .chart.ichart { height: 340px; }
+details.etf-manage > summary { cursor: pointer; font-weight: 600; user-select: none; }
+.chk-list { display: flex; flex-wrap: wrap; gap: 8px 22px; }
+label.chk { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+label.chk input { width: auto; min-height: 0; margin: 0; }
 .btn.on { background: var(--brand); border-color: var(--brand); color: #fff; }
 .today-row { min-height: 20px; font-size: 13px; margin-bottom: 2px; }
 .today { font-size: 12px; white-space: nowrap; }

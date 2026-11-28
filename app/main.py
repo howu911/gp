@@ -196,6 +196,13 @@ def api_etfs():
             "SELECT e.*, i.name AS index_name FROM etfs e JOIN indices i ON i.id = e.index_id ORDER BY e.code")]
 
 
+def _flag(v, default: int) -> int:
+    """把前端传来的开关值(true/false/1/0/"1"...)规范成 0/1;没传用默认值。"""
+    if v is None:
+        return default
+    return 0 if v in (False, 0, "0", "false", "False", "") else 1
+
+
 @app.post("/api/etfs")
 def api_add_etf(body: dict = Body(...)):
     code = str(body.get("code", "")).strip()
@@ -210,14 +217,16 @@ def api_add_etf(body: dict = Body(...)):
             raise bad("关联的指数不存在")
         if conn.execute("SELECT 1 FROM etfs WHERE code = ?", (code,)).fetchone():
             raise bad("该 ETF 已存在")
-        conn.execute("INSERT INTO etfs(code, name, index_id) VALUES(?,?,?)", (code, name, index_id))
+        conn.execute("INSERT INTO etfs(code, name, index_id, show) VALUES(?,?,?,?)",
+                     (code, name, index_id, _flag(body.get("show"), 1)))
     with db.session() as conn:
         return market.refresh_etf(conn, code)
 
 
 @app.put("/api/etfs/{code}")
 def api_update_etf(code: str, body: dict = Body(...)):
-    """修改 ETF 名称或关联指数。改关联会让该 ETF 的全部历史交易按新指数重新计算指数口径盈亏。"""
+    """修改 ETF 名称、关联指数或是否显示(show)。改关联会让该 ETF 的全部历史交易按新指数重新计算指数口径盈亏;
+    隐藏只影响仪表盘卡片和详情页的展示,交易记录与盈亏汇总不变。"""
     with db.session() as conn:
         cur = conn.execute("SELECT * FROM etfs WHERE code = ?", (code,)).fetchone()
         if not cur:
@@ -226,7 +235,8 @@ def api_update_etf(code: str, body: dict = Body(...)):
         index_id = str(body.get("index_id", cur["index_id"]) or "").strip()
         if not conn.execute("SELECT 1 FROM indices WHERE id = ?", (index_id,)).fetchone():
             raise bad("关联的指数不存在")
-        conn.execute("UPDATE etfs SET name=?, index_id=? WHERE code=?", (name, index_id, code))
+        show = _flag(body.get("show"), cur["show"])
+        conn.execute("UPDATE etfs SET name=?, index_id=?, show=? WHERE code=?", (name, index_id, show, code))
     return {"ok": True}
 
 

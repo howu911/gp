@@ -214,14 +214,66 @@ function cardHtml(c, tiers) {
       <span>距高点已过</span><span>${a.days_since_ath} 天 / ${a.trading_days_since_ath} 个交易日</span>
       <span>数据起点</span><span>${esc(a.history_start)}</span>
     </div>
-    <div class="sub">${pos}</div></a>`;
+    <div class="sub">${pos}${c.hidden_etfs ? `<div class="muted small" style="margin-top:6px">另有 ${c.hidden_etfs} 只 ETF 已隐藏(点进去管理)</div>` : ""}</div></a>`;
 }
 
 // ---------- 指数详情 ----------
+// 管理显示的 ETF:买的 ETF 会变,不再关注的可以隐藏(不删除、不影响交易记录和盈亏统计),新买的可以就地添加
+let etfManageOpen = false;
+function etfManagePanel(d, shown) {
+  const rows = d.etfs.map(e => {
+    const p = e.position && e.position.buy_count ? e.position : null;
+    return `<label class="chk"><input type="checkbox" data-etfshow="${esc(e.code)}" ${e.show ? "checked" : ""}>
+      <span>${esc(e.name)} <span class="muted">${esc(e.code)}</span></span>
+      <span class="muted small">${p ? `持仓 ${num(p.qty, 0)} 份` : "无持仓记录"}</span></label>`;
+  }).join("") || `<div class="muted small">该指数还没有关联的 ETF,在下方添加。</div>`;
+  return `<details class="panel etf-manage" id="etf-manage" ${etfManageOpen ? "open" : ""}>
+    <summary>管理显示的 ETF(显示 ${shown.length} / 共 ${d.etfs.length} 只)</summary>
+    <div class="muted small" style="margin:8px 0">勾选的 ETF 会显示在仪表盘卡片、分时标签和持仓表里。取消勾选只是隐藏,交易记录和总盈亏不受影响。</div>
+    <div class="chk-list">${rows}</div>
+    <form id="etf-add-form" class="row" style="margin-top:10px">
+      <label class="f">添加 ETF 代码(6 位)<input type="text" name="code" maxlength="6" inputmode="numeric" pattern="\\d{6}" placeholder="如 159632" autocomplete="off" required></label>
+      <label class="f">名称(留空自动查询)<input type="text" name="name"></label>
+      <button class="btn primary" type="submit">添加并关联到「${esc(d.index.name)}」</button>
+    </form>
+    <div class="muted small" style="margin-top:6px">新增后会自动拉取该 ETF 的行情。已关联到其他指数的 ETF 需要先到「设置」页改关联。</div></details>`;
+}
+
+function bindEtfManage(d) {
+  const box = document.getElementById("etf-manage");
+  if (!box) return;
+  box.addEventListener("toggle", () => { etfManageOpen = box.open; });
+  box.querySelectorAll("[data-etfshow]").forEach(cb => cb.addEventListener("change", async () => {
+    try {
+      await api("/api/etfs/" + cb.dataset.etfshow, { method: "PUT", json: { show: cb.checked } });
+      etfManageOpen = true;
+      const y = window.scrollY;
+      await viewIndex(d.index.id);   // 重新加载,分时标签/持仓表随之更新;并回到原来的滚动位置
+      window.scrollTo(0, y);
+    } catch (e) { cb.checked = !cb.checked; toast(e.message, "err"); }
+  }));
+  document.getElementById("etf-add-form").addEventListener("submit", async ev => {
+    ev.preventDefault();
+    const f = ev.target, btn = f.querySelector("button"), code = f.code.value.trim();
+    btn.disabled = true;
+    try {
+      let name = f.name.value.trim();
+      if (!name) { try { name = (await api("/api/etf-info?code=" + encodeURIComponent(code))).name || code; } catch (_) { name = code; } }
+      const r = await api("/api/etfs", { method: "POST", json: { code, name, index_id: d.index.id, show: true } });
+      toast(r.ok === false ? `已添加,但行情获取失败:${r.error}` : "已添加并显示", r.ok === false ? "err" : "ok");
+      etfManageOpen = true;
+      const y = window.scrollY;
+      await viewIndex(d.index.id);
+      window.scrollTo(0, y);
+    } catch (e) { toast(e.message, "err"); btn.disabled = false; }
+  });
+}
+
 async function viewIndex(id) {
   $app.innerHTML = `<div class="empty">加载中…</div>`;
   const d = await api("/api/indices/" + encodeURIComponent(id));
   const a = d.analysis;
+  const shown = d.etfs.filter(e => e.show);   // 隐藏的 ETF 不出现在分时标签和持仓表里,但仍计入总盈亏
   let html = `<div class="crumb"><a href="#/">← 返回仪表盘</a></div>
     <h2 style="margin-top:0">${esc(d.index.name)} <span class="muted small">${esc(d.index.source)} · ${esc(d.index.symbol)}</span></h2>`;
   if (!a) { $app.innerHTML = html + `<div class="empty">暂无行情数据,请点击右上角「刷新行情」。</div>`; return; }
@@ -236,19 +288,22 @@ async function viewIndex(id) {
   </div></div>
   <h2>当日分时</h2>
   <div class="panel"><div class="toolbar" id="it-tabs">${[{ kind: "index", id: d.index.id, label: d.index.name + "(指数)" },
-      ...d.etfs.map(e => ({ kind: "etf", id: e.code, label: `${e.name} ${e.code}` }))]
+      ...shown.map(e => ({ kind: "etf", id: e.code, label: `${e.name} ${e.code}` }))]
       .map((t, i) => `<button class="btn sm${i ? "" : " on"}" data-itab="${i}" data-kind="${t.kind}" data-id="${esc(t.id)}">${esc(t.label)}</button>`).join("")}</div>
     <div id="it-info" class="muted small" style="margin-bottom:6px">加载中…</div><div id="ichart" class="chart ichart"></div></div>
+  ${etfManagePanel(d, shown)}
   <h2>历史走势与回撤</h2>
   <div class="panel"><div class="toolbar">
     <button class="btn sm" data-range="1">近 1 年</button><button class="btn sm" data-range="3">近 3 年</button>
     <button class="btn sm" data-range="5">近 5 年</button><button class="btn sm" data-range="0">全部</button>
     <span class="muted small">图中圆点为你的买入点(按买入日指数点位);下方虚线为回撤档位。手机上可单指左右拖动、双指缩放。数据起点 ${esc(a.history_start)}</span></div>
     <div id="chart" class="chart"></div></div>`;
-  html += `<h2>持仓与盈亏</h2>` + positionTable(d.etfs);
+  html += `<h2>持仓与盈亏</h2>` + positionTable(shown) +
+    (d.etfs.length > shown.length ? `<div class="muted small" style="margin:-8px 0 12px">另有 ${d.etfs.length - shown.length} 只已隐藏的 ETF 不在上表中(其持仓仍计入总盈亏),可在上方「管理显示的 ETF」中重新显示。</div>` : "");
   html += `<h2>关联 ETF 的交易记录</h2>` + tradeTable(d.trades, { readonly: true });
   $app.innerHTML = html;
   drawChart(d);
+  bindEtfManage(d);
   // 分时:默认显示指数本身;切换标签后每 30 秒自动刷新当前标签
   const pickTab = b => {
     $app.querySelectorAll("[data-itab]").forEach(x => x.classList.toggle("on", x === b));

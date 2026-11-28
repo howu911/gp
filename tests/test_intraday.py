@@ -161,3 +161,11 @@ def test_api_intraday(client, monkeypatch):
     monkeypatch.setattr(intraday, "_cache", {})
     monkeypatch.setattr(intraday, "_get", lambda url: (_ for _ in ()).throw(RuntimeError("down")))
     assert client.get("/api/intraday", params={"kind": "index", "id": "csi300"}).status_code == 502
+
+
+def test_quotes_skip_hidden_etfs(client, monkeypatch):
+    monkeypatch.setattr(intraday, "_get", fake_upstream(price=108.0, prev=100.0))
+    assert "513100" in client.get("/api/quotes").json()["etfs"]
+    client.put("/api/etfs/513100", json={"show": False})
+    intraday._cache.clear()
+    assert "513100" not in client.get("/api/quotes").json()["etfs"]          # 隐藏的 ETF 不再请求行情
