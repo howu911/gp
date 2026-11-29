@@ -400,7 +400,7 @@ async function viewIndex(id) {
   <div class="panel"><div class="toolbar">
     <button class="btn sm" data-range="1">近 1 年</button><button class="btn sm" data-range="3">近 3 年</button>
     <button class="btn sm" data-range="5">近 5 年</button><button class="btn sm" data-range="0">全部</button>
-    <span class="muted small">图中圆点为你的买入点(按买入日指数点位);下方虚线为回撤档位。手机上可单指左右拖动、双指缩放。数据起点 ${esc(a.history_start)}</span></div>
+    <span class="muted small">图中红色圆点为你的买入点、绿色菱形为卖出点(按成交日指数点位);下方虚线为回撤档位。手机上可单指左右拖动、双指缩放。数据起点 ${esc(a.history_start)}</span></div>
     <div id="chart" class="chart"></div></div>`;
   html += `<h2>持仓与盈亏</h2>` + positionTable(shown) +
     (d.etfs.length > shown.length ? `<div class="muted small" style="margin:-8px 0 12px">另有 ${d.etfs.length - shown.length} 只已隐藏的 ETF 不在上表中(其持仓仍计入总盈亏),可在上方「管理显示的 ETF」中重新显示。</div>` : "");
@@ -432,10 +432,17 @@ function zoomRange(d, years) {
 function drawChart(d) {
   if (chart) { chart.dispose(); chart = null; }
   chart = echarts.init(document.getElementById("chart"));
-  const buys = d.trades.filter(t => t.side === "buy" && isNum(t.index_buy_close));
-  const priceMarks = buys.map(t => ({ value: [t.index_buy_date, t.index_buy_close], t }));
-  const ddMarks = buys.filter(t => isNum(t.dd_at_buy)).map(t => ({ value: [t.index_buy_date, t.dd_at_buy], t }));
-  const tipBuy = p => { const t = p.data.t; return `买入 ${esc(t.date)} ${esc(t.etf_code)}<br>ETF 价 ${num(t.price, 3)} × ${num(t.qty, 0)}<br>指数点位 ${num(t.index_buy_close)}<br>当时回撤 ${pct(t.dd_at_buy)}`; };
+  const withPt = d.trades.filter(t => isNum(t.index_buy_close) && t.index_buy_date);
+  const buys = withPt.filter(t => t.side === "buy"), sells = withPt.filter(t => t.side === "sell");
+  const mk = (ts, y) => ts.map(t => ({ value: [t.index_buy_date, t[y]], t }));
+  const priceMarks = mk(buys, "index_buy_close"), sellMarks = mk(sells, "index_buy_close");
+  const ddMarks = mk(buys.filter(t => isNum(t.dd_at_buy)), "dd_at_buy");
+  const sellDdMarks = mk(sells.filter(t => isNum(t.dd_at_buy)), "dd_at_buy");
+  const tipBuy = p => {
+    const t = p.data.t, sell = t.side === "sell";
+    return `${sell ? "卖出" : "买入"} ${esc(t.date)} ${esc(t.etf_code)}<br>ETF 价 ${num(t.price, 3)} × ${num(t.qty, 0)}<br>指数点位 ${num(t.index_buy_close)}<br>${sell ? "卖出时回撤" : "当时回撤"} ${pct(t.dd_at_buy)}`;
+  };
+  const SELL_STYLE = { color: "#1e8e3e", borderColor: "#fff", borderWidth: 1.5 };
   const tierLines = d.tiers.map(t => ({ yAxis: t.drawdown, name: t.drawdown + "%",
     label: { formatter: `${t.drawdown}% 加${t.add_pct}%`, position: "insideEndTop" } }));
   const n = d.dates.length;
@@ -447,7 +454,9 @@ function drawChart(d) {
     tooltip: { trigger: "axis", confine: true,
       formatter: ps => {
         const it = ps.filter(p => p.seriesName === "指数" || p.seriesName === "回撤");
-        const marks = ps.filter(p => p.data && p.data.t).map(tipBuy);
+        // 价格图和回撤图各有一个同一笔交易的标记,axis 触发时两个都会命中,按交易 id 去重
+        const seen = new Set();
+        const marks = ps.filter(p => p.data && p.data.t && !seen.has(p.data.t.id) && seen.add(p.data.t.id)).map(tipBuy);
         if (!it.length) return marks.join("<hr>");
         return `${it[0].axisValue}<br>` + it.map(p => `${p.seriesName}: ${p.seriesName === "回撤" ? pct(p.value) : num(p.value)}`).join("<br>") +
           (marks.length ? "<hr>" + marks.join("<hr>") : "");
@@ -465,10 +474,12 @@ function drawChart(d) {
     series: [
       { name: "指数", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.closes, showSymbol: false, lineStyle: { width: 1.5, color: "#2f6fed" } },
       { name: "买入点", type: "scatter", xAxisIndex: 0, yAxisIndex: 0, data: priceMarks, symbolSize: 11, itemStyle: { color: "#d93025", borderColor: "#fff", borderWidth: 1.5 }, z: 5 },
+      { name: "卖出点", type: "scatter", symbol: "diamond", xAxisIndex: 0, yAxisIndex: 0, data: sellMarks, symbolSize: 13, itemStyle: SELL_STYLE, z: 5 },
       { name: "回撤", type: "line", xAxisIndex: 1, yAxisIndex: 1, data: d.drawdowns, showSymbol: false,
         lineStyle: { width: 1, color: "#e8710a" }, areaStyle: { color: "rgba(232,113,10,.18)" },
         markLine: { symbol: "none", silent: true, lineStyle: { type: "dashed", color: "#c5221f" }, data: tierLines } },
       { name: "买入回撤", type: "scatter", xAxisIndex: 1, yAxisIndex: 1, data: ddMarks, symbolSize: 10, itemStyle: { color: "#d93025", borderColor: "#fff", borderWidth: 1.5 }, z: 5 },
+      { name: "卖出回撤", type: "scatter", symbol: "diamond", xAxisIndex: 1, yAxisIndex: 1, data: sellDdMarks, symbolSize: 12, itemStyle: SELL_STYLE, z: 5 },
     ],
   });
   window.onresize = () => { if (chart) chart.resize(); if (ichart) ichart.resize(); };

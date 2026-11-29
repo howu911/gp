@@ -53,6 +53,8 @@ def test_fifo_sell_realized_and_remaining():
     # 第二批:(3-2)*200 - 0 - 6*200/1200 = 199
     assert r[2]["realized_etf"] == pytest.approx(200 - 1)
     assert r[3]["realized_etf"] == pytest.approx(r[1]["realized_etf"] + r[2]["realized_etf"])
+    # 卖出行也要带指数日期和点位(仪表盘图表标记卖出点用)
+    assert r[3]["index_buy_date"] == "2024-01-04" and r[3]["index_buy_close"] == 1210
     # 指数口径:第一批 1000 * (1210/1000 - 1)=210;第二批 200*2.0=400 投入 * (1210/990 - 1)
     assert r[1]["realized_index"] == pytest.approx(1000 * 0.21)
     assert r[2]["realized_index"] == pytest.approx(400 * (1210 / 990 - 1))

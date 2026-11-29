@@ -209,6 +209,7 @@ def compute_trades(
         else:
             row["dd_at_buy"] = idx_dd(t)  # 卖出当日的指数回撤
             sp = idx_ref(t)
+            row["index_buy_date"] = sp[0] if sp else None    # 卖出点在指数上的日期(图表标记用)
             row["index_buy_close"] = sp[1] if sp else None   # 卖出时的指数点位
             row["index_point_manual"] = bool(t.get("index_point"))
             row["index_point_src"] = idx_src(t)

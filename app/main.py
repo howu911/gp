@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import alerts, backup, db, exits, intraday, market, notify, reports, service, valuation
@@ -155,7 +155,13 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/")
 def home():
-    return FileResponse(STATIC / "index.html")
+    # app.js / style.css 带上文件修改时间作版本号,首页本身不缓存:
+    # 否则浏览器会按 last-modified 启发式缓存旧的 JS,前端改了也看不到
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "style.css"):
+        v = int((STATIC / name).stat().st_mtime)
+        html = html.replace(f'/static/{name}"', f'/static/{name}?v={v}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 def bad(msg: str, code: int = 400) -> HTTPException:
